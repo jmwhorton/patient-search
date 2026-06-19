@@ -1,10 +1,10 @@
-"""Pre-harvest IDC + CDA + snapshot into one SQLite for the prototype.
+"""Pre-harvest IDC + CDA + snapshot into one SQLite.
 
-Run:
-    python -m prototype.harvest --all
-    python -m prototype.harvest --idc          # just IDC
-    python -m prototype.harvest --cda          # just CDA
-    python -m prototype.harvest --unified      # rebuild unified table
+Run from inside the patient-search directory:
+    python harvest.py --all
+    python harvest.py --idc          # just IDC
+    python harvest.py --cda          # just CDA
+    python harvest.py --unified      # rebuild unified table
 
 CDA is the slow step (remote API). IDC is local. Snapshot is read-only.
 """
@@ -19,7 +19,7 @@ from contextlib import closing
 
 import pandas as pd
 
-from prototype.config import PROTO_DB, SNAPSHOT_DB
+from config import PROTO_DB, SNAPSHOT_DB
 
 
 # ---------- helpers ----------

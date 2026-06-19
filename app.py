@@ -1,7 +1,7 @@
-"""Patient-centric search prototype for TCIA data.
+"""Patient-centric search for TCIA data.
 
 Run:
-    cd prototype
+    cd patient-search
     flask --app app run --debug --port 5050
 """
 from __future__ import annotations
@@ -11,7 +11,7 @@ from contextlib import closing
 
 from flask import Flask, g, jsonify, render_template, request
 
-from prototype.config import PROTO_DB
+from config import PROTO_DB
 
 app = Flask(__name__)
 
