@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>TCIA Patient Search (prototype)</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
+</head>
+<body>
+  <header>
+    <h1>TCIA Patient Search <span class="tag">prototype</span></h1>
+    <div id="stats" class="stats">loading…</div>
+  </header>
+
+  <section class="builder-section">
+    <div class="builder-header">
+      <h2>Custom Search Builder <span id="rule-count">(0)</span></h2>
+      <button id="clear-all" class="btn ghost">Clear All</button>
+    </div>
+    <div id="builder"></div>
+    <div class="builder-actions">
+      <button id="run" class="btn primary">Search</button>
+      <label class="toggle">
+        <input type="checkbox" id="include-non-tcia" />
+        <span>Include non-TCIA IDC datasets <em id="non-tcia-count"></em></span>
+      </label>
+      <span id="status" class="status"></span>
+    </div>
+  </section>
+
+  <section class="results-section">
+    <div class="results-header">
+      <div>
+        <select id="page-size">
+          <option>10</option><option selected>25</option><option>50</option><option>100</option>
+        </select>
+        <span>entries per page</span>
+      </div>
+      <div class="result-count"><span id="total">0</span> patients</div>
+    </div>
+    <div class="table-wrap">
+      <table id="results"><thead></thead><tbody></tbody></table>
+    </div>
+    <div class="pager">
+      <button id="prev" class="btn">Prev</button>
+      <span id="page-info"></span>
+      <button id="next" class="btn">Next</button>
+    </div>
+  </section>
+
+  <script src="{{ url_for('static', filename='search.js') }}"></script>
+</body>
+</html>

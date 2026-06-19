@@ -1,0 +1,344 @@
+// Patient-centric search UI — CDA-style nested AND/OR builder.
+
+const OP_LABELS = {
+  contains: "Contains",
+  equals: "Equals",
+  not_equals: "Not equals",
+  starts_with: "Starts with",
+  in: "In list",
+  not_in: "Not in list",
+  is_null: "Is empty",
+  is_not_null: "Is not empty",
+  "=": "=", "!=": "!=", "<": "<", "<=": "<=", ">": ">", ">=": ">=",
+  between: "Between",
+};
+
+let FIELDS = [];
+let FIELD_MAP = {};
+let valueCache = {};
+
+// Root query tree. Group = {op, rules: []}, Rule = {field, op, value}.
+let rootGroup = { op: "and", rules: [{ field: "diagnosis", op: "contains", value: "" }] };
+
+let currentPage = 0;
+let pageSize = 25;
+let lastTotal = 0;
+
+// ---------- init ----------
+
+async function init() {
+  const fieldsRes = await fetch("/api/fields").then(r => r.json());
+  FIELDS = fieldsRes.fields;
+  FIELDS.forEach(f => FIELD_MAP[f.key] = f);
+
+  const stats = await fetch("/api/stats").then(r => r.json());
+  const fmt = n => (n ?? "?").toLocaleString?.() ?? "?";
+  document.getElementById("stats").innerHTML =
+    `<strong>TCIA:</strong> ${fmt(stats.tcia_patients)} patients across ${fmt(stats.tcia_collections)} of ${fmt(stats.tcia_datasets)} published datasets ` +
+    `<span style="color:#9ca3af">· non-TCIA also indexed: ${fmt(stats.non_tcia_patients)} · IDC ${fmt(stats.in_idc)} · CDA ${fmt(stats.in_cda)}</span>`;
+  const nonTciaEl = document.getElementById("non-tcia-count");
+  if (nonTciaEl) nonTciaEl.textContent = `(${fmt(stats.non_tcia_patients)})`;
+
+  document.getElementById("clear-all").onclick = () => {
+    rootGroup = { op: "and", rules: [] };
+    render();
+  };
+  document.getElementById("run").onclick = () => { currentPage = 0; runSearch(); };
+  document.getElementById("include-non-tcia").onchange = () => { currentPage = 0; runSearch(); };
+  document.getElementById("page-size").onchange = (e) => { pageSize = +e.target.value; currentPage = 0; runSearch(); };
+  document.getElementById("prev").onclick = () => { if (currentPage > 0) { currentPage--; runSearch(); } };
+  document.getElementById("next").onclick = () => {
+    if ((currentPage + 1) * pageSize < lastTotal) { currentPage++; runSearch(); }
+  };
+
+  render();
+  runSearch();
+}
+
+// ---------- builder rendering ----------
+
+function render() {
+  const root = document.getElementById("builder");
+  root.innerHTML = "";
+  root.appendChild(renderGroup(rootGroup, null));
+  document.getElementById("rule-count").textContent = `(${countRules(rootGroup)})`;
+}
+
+function countRules(node) {
+  if (node.rules) return node.rules.reduce((a, r) => a + countRules(r), 0);
+  return 1;
+}
+
+function renderGroup(group, parent) {
+  const el = document.createElement("div");
+  el.className = "group";
+
+  const label = document.createElement("div");
+  label.className = "group-label";
+  label.textContent = group.op.toUpperCase();
+  label.title = "Click to toggle AND/OR";
+  label.onclick = () => { group.op = group.op === "and" ? "or" : "and"; render(); };
+  el.appendChild(label);
+
+  if (parent) {
+    const rm = document.createElement("button");
+    rm.className = "group-remove";
+    rm.textContent = "×";
+    rm.title = "Remove group";
+    rm.onclick = () => { parent.rules = parent.rules.filter(r => r !== group); render(); };
+    el.appendChild(rm);
+  }
+
+  for (const child of group.rules) {
+    if (child.rules) {
+      el.appendChild(renderGroup(child, group));
+    } else {
+      el.appendChild(renderRule(child, group));
+    }
+  }
+
+  const actions = document.createElement("div");
+  actions.className = "add-row";
+  const addCond = document.createElement("button");
+  addCond.className = "btn";
+  addCond.textContent = "Add Condition";
+  addCond.onclick = () => {
+    group.rules.push({ field: FIELDS[0].key, op: FIELDS[0].ops[0], value: "" });
+    render();
+  };
+  actions.appendChild(addCond);
+
+  const addGroup = document.createElement("button");
+  addGroup.className = "btn";
+  addGroup.textContent = "Add Group";
+  addGroup.onclick = () => {
+    group.rules.push({ op: "and", rules: [{ field: FIELDS[0].key, op: FIELDS[0].ops[0], value: "" }] });
+    render();
+  };
+  actions.appendChild(addGroup);
+
+  el.appendChild(actions);
+  return el;
+}
+
+function renderRule(rule, parent) {
+  const el = document.createElement("div");
+  el.className = "rule";
+
+  const fieldSel = document.createElement("select");
+  fieldSel.className = "field";
+  for (const f of FIELDS) {
+    const o = document.createElement("option");
+    o.value = f.key; o.textContent = f.label;
+    if (f.key === rule.field) o.selected = true;
+    fieldSel.appendChild(o);
+  }
+  fieldSel.onchange = (e) => {
+    rule.field = e.target.value;
+    const spec = FIELD_MAP[rule.field];
+    rule.op = spec.ops[0];
+    rule.value = spec.type === "number" ? "" : "";
+    render();
+  };
+  el.appendChild(fieldSel);
+
+  const opSel = document.createElement("select");
+  opSel.className = "op";
+  const spec = FIELD_MAP[rule.field];
+  for (const op of spec.ops) {
+    const o = document.createElement("option");
+    o.value = op; o.textContent = OP_LABELS[op] || op;
+    if (op === rule.op) o.selected = true;
+    opSel.appendChild(o);
+  }
+  opSel.onchange = (e) => { rule.op = e.target.value; render(); };
+  el.appendChild(opSel);
+
+  // Value input depends on field type and op
+  const valEl = makeValueInput(rule, spec);
+  el.appendChild(valEl);
+
+  const nest = document.createElement("button");
+  nest.className = "nest";
+  nest.textContent = ">";
+  nest.title = "Wrap in nested group";
+  nest.onclick = () => {
+    const idx = parent.rules.indexOf(rule);
+    parent.rules[idx] = { op: "and", rules: [rule] };
+    render();
+  };
+  el.appendChild(nest);
+
+  const rm = document.createElement("button");
+  rm.className = "remove";
+  rm.textContent = "×";
+  rm.title = "Remove condition";
+  rm.onclick = () => { parent.rules = parent.rules.filter(r => r !== rule); render(); };
+  el.appendChild(rm);
+
+  return el;
+}
+
+function makeValueInput(rule, spec) {
+  if (rule.op === "is_null" || rule.op === "is_not_null") {
+    const span = document.createElement("span");
+    span.className = "value";
+    span.style.border = "none";
+    span.textContent = "—";
+    return span;
+  }
+
+  if (spec.type === "bool") {
+    const sel = document.createElement("select");
+    sel.className = "value";
+    for (const v of [{ v: true, l: "Yes" }, { v: false, l: "No" }]) {
+      const o = document.createElement("option");
+      o.value = String(v.v); o.textContent = v.l;
+      if (Boolean(rule.value) === v.v) o.selected = true;
+      sel.appendChild(o);
+    }
+    sel.onchange = (e) => { rule.value = e.target.value === "true"; };
+    if (rule.value === "" || rule.value === undefined) rule.value = true;
+    return sel;
+  }
+
+  if (spec.type === "enum") {
+    const sel = document.createElement("select");
+    sel.className = "value";
+    sel.innerHTML = `<option value="">— loading —</option>`;
+    loadValues(rule.field).then(values => {
+      sel.innerHTML = "";
+      const placeholder = document.createElement("option");
+      placeholder.value = ""; placeholder.textContent = "— select —";
+      sel.appendChild(placeholder);
+      for (const v of values) {
+        const o = document.createElement("option");
+        o.value = v.value; o.textContent = `${v.value} (${v.count.toLocaleString()})`;
+        if (rule.value === v.value) o.selected = true;
+        sel.appendChild(o);
+      }
+    });
+    sel.onchange = (e) => { rule.value = e.target.value; };
+    return sel;
+  }
+
+  if (spec.type === "number" && rule.op === "between") {
+    const wrap = document.createElement("span");
+    wrap.className = "value";
+    wrap.style.border = "none";
+    wrap.style.display = "flex"; wrap.style.gap = "0.5rem";
+    const v = Array.isArray(rule.value) ? rule.value : ["", ""];
+    rule.value = v;
+    const a = document.createElement("input");
+    a.type = "number"; a.placeholder = "min"; a.value = v[0]; a.className = "value"; a.style.flex = "1";
+    a.oninput = (e) => { rule.value[0] = e.target.value === "" ? "" : +e.target.value; };
+    const b = document.createElement("input");
+    b.type = "number"; b.placeholder = "max"; b.value = v[1]; b.className = "value"; b.style.flex = "1";
+    b.oninput = (e) => { rule.value[1] = e.target.value === "" ? "" : +e.target.value; };
+    wrap.appendChild(a); wrap.appendChild(b);
+    return wrap;
+  }
+
+  const inp = document.createElement("input");
+  inp.className = "value";
+  inp.type = spec.type === "number" ? "number" : "text";
+  inp.value = rule.value ?? "";
+  inp.placeholder = spec.type === "number" ? "value" : "search…";
+  inp.oninput = (e) => {
+    rule.value = spec.type === "number" ? (e.target.value === "" ? "" : +e.target.value) : e.target.value;
+  };
+  return inp;
+}
+
+async function loadValues(field) {
+  if (valueCache[field]) return valueCache[field];
+  const res = await fetch(`/api/values?field=${encodeURIComponent(field)}`).then(r => r.json());
+  valueCache[field] = res.values || [];
+  return valueCache[field];
+}
+
+// ---------- search ----------
+
+function cleanQuery(node) {
+  if (node.rules) {
+    const rules = node.rules.map(cleanQuery).filter(Boolean);
+    if (!rules.length) return null;
+    return { op: node.op, rules };
+  }
+  if (node.value === "" || node.value === undefined || node.value === null) {
+    if (node.op === "is_null" || node.op === "is_not_null") {
+      return { field: node.field, op: node.op };
+    }
+    return null;
+  }
+  if (Array.isArray(node.value) && node.value.some(v => v === "" || v === null || v === undefined)) {
+    return null;
+  }
+  return { field: node.field, op: node.op, value: node.value };
+}
+
+async function runSearch() {
+  const status = document.getElementById("status");
+  status.textContent = "searching…";
+  const cleaned = cleanQuery(rootGroup) || { op: "and", rules: [] };
+  const includeNonTcia = document.getElementById("include-non-tcia").checked;
+  const body = { query: cleaned, limit: pageSize, offset: currentPage * pageSize, include_non_tcia: includeNonTcia };
+  try {
+    const res = await fetch("/api/search", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }).then(r => r.json());
+    if (res.error) { status.textContent = `error: ${res.error}`; return; }
+    lastTotal = res.total;
+    renderResults(res);
+    status.textContent = `${res.total.toLocaleString()} matches`;
+  } catch (e) {
+    status.textContent = `error: ${e.message}`;
+  }
+}
+
+function renderResults(res) {
+  document.getElementById("total").textContent = res.total.toLocaleString();
+  const thead = document.querySelector("#results thead");
+  const tbody = document.querySelector("#results tbody");
+  thead.innerHTML = "";
+  tbody.innerHTML = "";
+
+  const tr = document.createElement("tr");
+  for (const c of res.columns) {
+    const th = document.createElement("th");
+    th.textContent = c;
+    tr.appendChild(th);
+  }
+  thead.appendChild(tr);
+
+  for (const row of res.rows) {
+    const r = document.createElement("tr");
+    for (const c of res.columns) {
+      const td = document.createElement("td");
+      const v = row[c];
+      if (c === "in_idc" || c === "in_cda") {
+        td.className = "checkmark " + (v ? "yes" : "no");
+        td.textContent = v ? "✓" : "—";
+      } else if (v === null || v === undefined || v === "") {
+        td.textContent = "";
+        td.style.color = "#ccc";
+      } else {
+        const s = String(v);
+        td.textContent = s.length > 80 ? s.slice(0, 80) + "…" : s;
+        td.title = s;
+      }
+      r.appendChild(td);
+    }
+    tbody.appendChild(r);
+  }
+
+  const start = res.offset + 1;
+  const end = Math.min(res.offset + res.rows.length, res.total);
+  document.getElementById("page-info").textContent = res.total ? `${start}–${end} of ${res.total.toLocaleString()}` : "no results";
+  document.getElementById("prev").disabled = res.offset === 0;
+  document.getElementById("next").disabled = end >= res.total;
+}
+
+init();
