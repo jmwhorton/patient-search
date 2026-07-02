@@ -13,6 +13,10 @@ const OP_LABELS = {
   between: "Between",
 };
 
+// Set this once the LLM service is available. When null, "Search with AI"
+// falls back to the temporary manual paste box below.
+const LLM_ENDPOINT = null;
+
 let FIELDS = [];
 let FIELD_MAP = {};
 let valueCache = {};
@@ -43,6 +47,12 @@ async function init() {
     rootGroup = { op: "and", rules: [] };
     render();
   };
+  document.getElementById("nl-send").onclick = handleNlSend;
+  document.getElementById("nl-apply").onclick = handleNlApply;
+  document.getElementById("nl-query").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) handleNlSend();
+  });
+
   document.getElementById("run").onclick = () => { currentPage = 0; runSearch(); };
   document.getElementById("include-non-tcia").onchange = () => { currentPage = 0; runSearch(); };
   document.getElementById("page-size").onchange = (e) => { pageSize = +e.target.value; currentPage = 0; runSearch(); };
@@ -53,6 +63,107 @@ async function init() {
 
   render();
   runSearch();
+}
+
+// ---------- natural language search ----------
+
+async function handleNlSend() {
+  const status = document.getElementById("nl-status");
+  const text = document.getElementById("nl-query").value.trim();
+  if (!text) { status.textContent = "Type a description first."; return; }
+
+  if (!LLM_ENDPOINT) {
+    // Dummy interaction until the LLM URL is wired up. Reveal the temporary
+    // paste box so results can be supplied by hand.
+    status.textContent = "No LLM endpoint configured yet — paste the JSON response below.";
+    const manual = document.getElementById("nl-manual");
+    manual.open = true;
+    document.getElementById("nl-json").focus();
+    return;
+  }
+
+  status.textContent = "Asking the assistant…";
+  try {
+    const res = await fetch(LLM_ENDPOINT, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ query: text }),
+    }).then(r => r.json());
+    // The LLM is expected to return a query tree (or {query: {...}}).
+    applyLlmQuery(res, status);
+  } catch (e) {
+    status.textContent = `error: ${e.message}`;
+  }
+}
+
+function handleNlApply() {
+  const status = document.getElementById("nl-json-status");
+  const raw = document.getElementById("nl-json").value.trim();
+  if (!raw) { status.textContent = "Paste a JSON response first."; return; }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (e) {
+    status.textContent = `invalid JSON: ${e.message}`;
+    return;
+  }
+  applyLlmQuery(parsed, status);
+}
+
+// Accept a few reasonable shapes and load them into the builder:
+//   {op, rules:[...]}            — a full query tree
+//   {query: {op, rules:[...]}}   — wrapped tree
+//   [ {field,op,value}, ... ]    — a flat list of conditions (AND-joined)
+function applyLlmQuery(data, status) {
+  let tree = data && data.query ? data.query : data;
+  if (Array.isArray(tree)) tree = { op: "and", rules: tree };
+  if (!tree || typeof tree !== "object" || !Array.isArray(tree.rules)) {
+    status.textContent = "Unrecognized format — expected {op, rules:[…]}.";
+    return;
+  }
+
+  const warnings = [];
+  const normalized = normalizeGroup(tree, warnings);
+
+  rootGroup = normalized;
+  render();
+  currentPage = 0;
+  runSearch();
+
+  const summary = `Loaded ${countRules(normalized)} condition(s).`;
+  status.textContent = warnings.length ? `${summary} Skipped: ${warnings.join("; ")}` : summary;
+}
+
+function normalizeGroup(node, warnings) {
+  const op = String(node.op || "and").toLowerCase() === "or" ? "or" : "and";
+  const rules = [];
+  for (const child of node.rules || []) {
+    if (child && Array.isArray(child.rules)) {
+      rules.push(normalizeGroup(child, warnings));
+    } else {
+      const r = normalizeRule(child, warnings);
+      if (r) rules.push(r);
+    }
+  }
+  return { op, rules };
+}
+
+function normalizeRule(rule, warnings) {
+  if (!rule || !rule.field) { warnings.push("rule with no field"); return null; }
+  const spec = FIELD_MAP[rule.field];
+  if (!spec) { warnings.push(`unknown field "${rule.field}"`); return null; }
+  let op = rule.op || spec.ops[0];
+  if (!spec.ops.includes(op)) {
+    warnings.push(`op "${op}" invalid for ${rule.field}`);
+    op = spec.ops[0];
+  }
+  let value = rule.value;
+  if (spec.type === "number" && value != null && op !== "between" && !Array.isArray(value)) {
+    const n = Number(value);
+    if (!Number.isNaN(n)) value = n;
+  }
+  if (spec.type === "bool") value = value === true || value === "true" || value === 1;
+  return { field: rule.field, op, value: value ?? "" };
 }
 
 // ---------- builder rendering ----------

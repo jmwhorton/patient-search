@@ -26,13 +26,40 @@ h2 { font-size: 1rem; margin: 0; font-weight: 600; }
 .tag { font-size: 0.7rem; background: #fef3c7; color: #92400e; padding: 2px 6px; border-radius: 4px; margin-left: 8px; vertical-align: middle; }
 .stats { color: var(--muted); font-size: 0.85rem; }
 
-.builder-section, .results-section {
+.builder-section, .results-section, .nl-section {
   border: 1px solid var(--border);
   border-radius: 6px;
   padding: 1rem;
   background: var(--panel);
   margin-bottom: 1rem;
 }
+
+/* Natural language search */
+.nl-header { display: flex; align-items: center; gap: 0.5rem; }
+.nl-help { color: var(--muted); font-size: 0.85rem; margin: 0.4rem 0 0.6rem; }
+.nl-input-row { display: flex; gap: 0.5rem; align-items: stretch; }
+.nl-input-row textarea {
+  flex: 1;
+  padding: 0.5rem;
+  border: 2px solid var(--blue);
+  border-radius: 4px;
+  font-family: inherit;
+  font-size: 0.9rem;
+  resize: vertical;
+}
+.nl-input-row .btn { white-space: nowrap; }
+.nl-manual { margin-top: 0.75rem; border-top: 1px dashed var(--border); padding-top: 0.5rem; }
+.nl-manual summary { cursor: pointer; font-size: 0.85rem; color: var(--muted); user-select: none; }
+.nl-manual textarea {
+  width: 100%;
+  padding: 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.8rem;
+  resize: vertical;
+}
+.nl-manual-actions { display: flex; align-items: center; gap: 1rem; margin-top: 0.5rem; }
 .builder-header, .results-header, .builder-actions, .pager {
   display: flex; justify-content: space-between; align-items: center; gap: 1rem;
 }

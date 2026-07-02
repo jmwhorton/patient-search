@@ -11,6 +11,28 @@
     <div id="stats" class="stats">loading…</div>
   </header>
 
+  <section class="nl-section">
+    <div class="nl-header">
+      <h2>Natural Language Search <span class="tag">AI</span></h2>
+    </div>
+    <p class="nl-help">Describe the patients you're looking for in plain English — e.g. <em>"female CT patients over 35 with a lung diagnosis"</em>.</p>
+    <div class="nl-input-row">
+      <textarea id="nl-query" rows="2" placeholder="Describe your search…"></textarea>
+      <button id="nl-send" class="btn primary">Search with AI</button>
+    </div>
+    <span id="nl-status" class="status"></span>
+
+    <details id="nl-manual" class="nl-manual">
+      <summary>Paste LLM response (temporary)</summary>
+      <p class="nl-help">Paste the JSON search parameters returned by the LLM, then click Apply. The search builder below will be populated automatically.</p>
+      <textarea id="nl-json" rows="8" placeholder='{"op":"and","rules":[{"field":"sex","op":"equals","value":"Female"},{"field":"age_years","op":">","value":35}]}'></textarea>
+      <div class="nl-manual-actions">
+        <button id="nl-apply" class="btn primary">Apply to Search</button>
+        <span id="nl-json-status" class="status"></span>
+      </div>
+    </details>
+  </section>
+
   <section class="builder-section">
     <div class="builder-header">
       <h2>Custom Search Builder <span id="rule-count">(0)</span></h2>
