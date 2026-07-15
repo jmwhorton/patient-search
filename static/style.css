@@ -142,3 +142,55 @@ td.checkmark { text-align: center; }
 .result-count { color: var(--muted); font-size: 0.85rem; }
 .pager { justify-content: center; margin-top: 0.5rem; }
 #page-info { color: var(--muted); font-size: 0.85rem; padding: 0 0.5rem; }
+
+/* Selection */
+.select-col { width: 1.5rem; }
+td.select-cell { text-align: center; padding: 0.3rem 0.2rem; }
+.patient-check, .collection-check { cursor: pointer; margin: 0; }
+.selection-info { color: var(--blue); font-weight: 600; }
+.ds-name { display: inline-flex; align-items: center; gap: 0.1rem; }
+
+/* Expandable per-patient dataset detail */
+.expand-col { width: 1.5rem; }
+td.expand-cell { text-align: center; padding: 0.3rem 0.2rem; }
+.expander {
+  background: none; border: none; cursor: pointer;
+  color: var(--muted); font-size: 0.7rem; line-height: 1; padding: 2px 4px;
+}
+.expander:hover, .expander.open { color: var(--blue); }
+
+.detail-row > td { background: #eef2f7; padding: 0.75rem 1rem; }
+.detail-panel { font-size: 0.85rem; }
+.detail-head { color: var(--muted); margin-bottom: 0.5rem; font-weight: 600; }
+
+.ds-card {
+  background: #fff; border: 1px solid var(--border); border-radius: 5px;
+  padding: 0.55rem 0.75rem; margin-bottom: 0.5rem;
+}
+.ds-card:last-child { margin-bottom: 0; }
+.ds-card.current { border-color: var(--blue); box-shadow: inset 0 0 0 1px var(--blue); }
+/* Search match coding (only applied when a filter is active) */
+.ds-card.match { border-left: 4px solid var(--green); background: #f0fdf4; }
+.ds-card.nomatch { border-left: 4px solid #e5e7eb; background: #fafafa; opacity: 0.72; }
+.ds-card.match.current { border-color: var(--blue); }
+
+.ds-title {
+  display: flex; justify-content: space-between; align-items: baseline;
+  gap: 1rem; flex-wrap: wrap; font-weight: 600; margin-bottom: 0.4rem;
+}
+.ds-current {
+  font-size: 0.68rem; font-weight: 600; background: #dbeafe; color: #1e40af;
+  padding: 1px 6px; border-radius: 4px; vertical-align: middle;
+}
+.ds-link { font-weight: 400; font-size: 0.8rem; }
+.ds-link a { color: var(--blue); text-decoration: none; }
+.ds-link a:hover { text-decoration: underline; }
+
+.ds-fields {
+  display: grid; grid-template-columns: max-content 1fr;
+  gap: 0.15rem 0.9rem; margin: 0;
+}
+.ds-fields dt { color: var(--muted); }
+.ds-fields dd { margin: 0; word-break: break-word; }
+
+.detail-loading { color: var(--muted); font-style: italic; }

@@ -28,6 +28,11 @@ let currentPage = 0;
 let pageSize = 25;
 let lastTotal = 0;
 
+// Query that produced the current results — used to color/cascade dataset cards.
+let lastQuery = { op: "and", rules: [] };
+let lastIncludeNonTcia = false;
+let lastActiveQuery = false;
+
 // ---------- init ----------
 
 async function init() {
@@ -358,6 +363,27 @@ function makeValueInput(rule, spec) {
   inp.oninput = (e) => {
     rule.value = spec.type === "number" ? (e.target.value === "" ? "" : +e.target.value) : e.target.value;
   };
+
+  if (spec.type === "text") {
+    const listId = `datalist-${spec.column || rule.field}`;
+    inp.setAttribute("list", listId);
+    let datalist = document.getElementById(listId);
+    if (!datalist) {
+      datalist = document.createElement("datalist");
+      datalist.id = listId;
+      document.body.appendChild(datalist);
+    }
+    loadValues(rule.field).then(values => {
+      datalist.innerHTML = "";
+      for (const v of values) {
+        const o = document.createElement("option");
+        o.value = v.value;
+        o.label = `${v.value} (${v.count.toLocaleString()})`;
+        datalist.appendChild(o);
+      }
+    });
+  }
+
   return inp;
 }
 
@@ -394,6 +420,13 @@ async function runSearch() {
   const cleaned = cleanQuery(rootGroup) || { op: "and", rules: [] };
   const includeNonTcia = document.getElementById("include-non-tcia").checked;
   const body = { query: cleaned, limit: pageSize, offset: currentPage * pageSize, include_non_tcia: includeNonTcia };
+
+  // Remember what produced these results; match status is query-dependent, so
+  // drop the per-patient dataset cache (selections themselves persist).
+  lastQuery = cleaned;
+  lastIncludeNonTcia = includeNonTcia;
+  lastActiveQuery = Array.isArray(cleaned.rules) && cleaned.rules.length > 0;
+  patientDatasetsCache = {};
   try {
     const res = await fetch("/api/search", {
       method: "POST",
@@ -417,6 +450,12 @@ function renderResults(res) {
   tbody.innerHTML = "";
 
   const tr = document.createElement("tr");
+  const thSelect = document.createElement("th");
+  thSelect.className = "select-col";
+  tr.appendChild(thSelect);
+  const thExpand = document.createElement("th");
+  thExpand.className = "expand-col";
+  tr.appendChild(thExpand);
   for (const c of res.columns) {
     const th = document.createElement("th");
     th.textContent = c;
@@ -424,8 +463,32 @@ function renderResults(res) {
   }
   thead.appendChild(tr);
 
+  const colspan = res.columns.length + 2;
   for (const row of res.rows) {
     const r = document.createElement("tr");
+
+    const tdSel = document.createElement("td");
+    tdSel.className = "select-cell";
+    const pcb = document.createElement("input");
+    pcb.type = "checkbox";
+    pcb.className = "patient-check";
+    pcb.dataset.pid = row.patient_id ?? "";
+    pcb.dataset.collection = row.collection ?? "";
+    pcb.title = "Select this patient (and all its collections)";
+    pcb.onchange = () => onPatientToggle(row.patient_id, row.collection, pcb);
+    tdSel.appendChild(pcb);
+    r.appendChild(tdSel);
+
+    const tdEx = document.createElement("td");
+    tdEx.className = "expand-cell";
+    const btn = document.createElement("button");
+    btn.className = "expander";
+    btn.textContent = "▶";
+    btn.title = "Show the datasets this patient comes from";
+    btn.onclick = () => toggleDetail(r, btn, row, colspan);
+    tdEx.appendChild(btn);
+    r.appendChild(tdEx);
+
     for (const c of res.columns) {
       const td = document.createElement("td");
       const v = row[c];
@@ -450,6 +513,203 @@ function renderResults(res) {
   document.getElementById("page-info").textContent = res.total ? `${start}–${end} of ${res.total.toLocaleString()}` : "no results";
   document.getElementById("prev").disabled = res.offset === 0;
   document.getElementById("next").disabled = end >= res.total;
+
+  refreshSelection();
+}
+
+// ---------- selection state ----------
+// A selection is a set of (patient, collection) pairs. The patient checkbox is
+// the parent: checking it selects every collection under that patient (fetched
+// lazily); the collection checkboxes in the expand panel are the children.
+
+let patientDatasetsCache = {};     // pid -> datasets[] (from the endpoint)
+const selected = new Map();        // pid -> Set(collection)
+
+async function loadPatientDatasets(pid, collection) {
+  if (patientDatasetsCache[pid]) return patientDatasetsCache[pid];
+  const res = await fetch("/api/patient_datasets", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      patient_id: pid ?? "", collection: collection ?? "",
+      query: lastQuery, include_non_tcia: lastIncludeNonTcia,
+    }),
+  }).then(r => r.json());
+  patientDatasetsCache[pid] = res.datasets || [];
+  return patientDatasetsCache[pid];
+}
+
+async function onPatientToggle(pid, collection, checkbox) {
+  if (checkbox.checked) {
+    const ds = await loadPatientDatasets(pid, collection);
+    // Only the collections that match the active search (all, if no filter).
+    const chosen = ds.filter(d => d.matches_search).map(d => d.collection);
+    if (chosen.length) selected.set(pid, new Set(chosen));
+    else selected.delete(pid);
+  } else {
+    selected.delete(pid);
+  }
+  refreshSelection();
+}
+
+function onCollectionToggle(pid, coll, checkbox) {
+  let set = selected.get(pid);
+  if (!set) { set = new Set(); selected.set(pid, set); }
+  if (checkbox.checked) set.add(coll); else set.delete(coll);
+  if (set.size === 0) selected.delete(pid);
+  refreshSelection();
+}
+
+function refreshSelection() {
+  document.querySelectorAll(".patient-check").forEach(cb => {
+    const set = selected.get(cb.dataset.pid);
+    const total = patientDatasetsCache[cb.dataset.pid]?.length;
+    if (!set || set.size === 0) {
+      cb.checked = false; cb.indeterminate = false;
+    } else if (total != null && set.size >= total) {
+      cb.checked = true; cb.indeterminate = false;
+    } else {
+      cb.checked = false; cb.indeterminate = true;
+    }
+  });
+  document.querySelectorAll(".collection-check").forEach(cb => {
+    cb.checked = !!selected.get(cb.dataset.pid)?.has(cb.dataset.coll);
+  });
+  let patients = 0, colls = 0;
+  selected.forEach(set => { if (set.size) { patients++; colls += set.size; } });
+  const el = document.getElementById("selection-info");
+  if (el) el.textContent = patients
+    ? `${patients} patient${patients > 1 ? "s" : ""}, ${colls} collection${colls > 1 ? "s" : ""} selected · `
+    : "";
+}
+
+// ---------- expandable per-patient dataset detail ----------
+
+async function toggleDetail(rowEl, btn, row, colspan) {
+  const next = rowEl.nextElementSibling;
+  if (next && next.classList.contains("detail-row")) {
+    next.remove();
+    btn.textContent = "▶";
+    btn.classList.remove("open");
+    return;
+  }
+  btn.textContent = "▼";
+  btn.classList.add("open");
+
+  const detail = document.createElement("tr");
+  detail.className = "detail-row";
+  const td = document.createElement("td");
+  td.colSpan = colspan;
+  td.innerHTML = `<div class="detail-loading">loading dataset info…</div>`;
+  detail.appendChild(td);
+  rowEl.after(detail);
+
+  try {
+    const datasets = await loadPatientDatasets(row.patient_id, row.collection);
+    td.innerHTML = "";
+    td.appendChild(renderPatientDatasets(row, datasets));
+    refreshSelection();
+  } catch (e) {
+    td.innerHTML = `<div class="detail-loading">error: ${e.message}</div>`;
+  }
+}
+
+const SOURCE_LABELS = [
+  ["in_idc", "IDC"], ["in_pathdb", "PathDB"], ["in_nifti", "NIfTI"],
+  ["in_controlled", "Controlled"], ["in_manifest", "Manifest"], ["in_cda", "CDA"],
+];
+
+function renderPatientDatasets(row, datasets) {
+  const wrap = document.createElement("div");
+  wrap.className = "detail-panel";
+
+  const head = document.createElement("div");
+  head.className = "detail-head";
+  let headText = `Patient ${row.patient_id} — in ${datasets.length} collection${datasets.length === 1 ? "" : "s"}`;
+  if (lastActiveQuery) {
+    const n = datasets.filter(d => d.matches_search).length;
+    headText += ` · ${n} match your search (green)`;
+  }
+  head.textContent = headText;
+  wrap.appendChild(head);
+
+  if (!datasets.length) {
+    wrap.appendChild(document.createTextNode("No dataset info available."));
+    return wrap;
+  }
+
+  for (const d of datasets) {
+    const card = document.createElement("div");
+    card.className = "ds-card" + (d.is_current ? " current" : "")
+      + (lastActiveQuery ? (d.matches_search ? " match" : " nomatch") : "");
+
+    const sources = SOURCE_LABELS.filter(([k]) => d[k]).map(([, l]) => l).join(", ");
+    const fields = [
+      ["Title", d.title],
+      ["Access", d.access_level],
+      ["Sources", sources],
+      ["Diagnosis", d.diagnosis],
+      ["Cancer type", d.cancer_types],
+      ["Anatomy / body part", d.body_parts],
+      ["Modalities", d.modalities],
+      ["Stage", d.stage],
+      ["Dataset subjects", d.subjects],
+      ["Program", d.program],
+    ].filter(([, v]) => v !== null && v !== undefined && v !== "");
+
+    const titleEl = document.createElement("div");
+    titleEl.className = "ds-title";
+    const name = document.createElement("span");
+    name.className = "ds-name";
+
+    const ccb = document.createElement("input");
+    ccb.type = "checkbox";
+    ccb.className = "collection-check";
+    ccb.dataset.pid = row.patient_id ?? "";
+    ccb.dataset.coll = d.collection;
+    ccb.title = "Select this collection for this patient";
+    ccb.onchange = () => onCollectionToggle(row.patient_id, d.collection, ccb);
+    name.appendChild(ccb);
+    name.appendChild(document.createTextNode(" " + d.collection));
+    if (d.is_current) {
+      const badge = document.createElement("span");
+      badge.className = "ds-current";
+      badge.textContent = "current row";
+      name.appendChild(document.createTextNode(" "));
+      name.appendChild(badge);
+    }
+    titleEl.appendChild(name);
+
+    const links = document.createElement("span");
+    links.className = "ds-link";
+    if (d.link) links.appendChild(makeLink(d.link, "TCIA page ↗"));
+    if (d.doi) {
+      if (d.link) links.appendChild(document.createTextNode(" · "));
+      links.appendChild(makeLink(`https://doi.org/${encodeURIComponent(d.doi)}`, d.doi));
+    }
+    titleEl.appendChild(links);
+    card.appendChild(titleEl);
+
+    const dl = document.createElement("dl");
+    dl.className = "ds-fields";
+    for (const [k, v] of fields) {
+      const dt = document.createElement("dt"); dt.textContent = k;
+      const dd = document.createElement("dd"); dd.textContent = String(v);
+      dl.appendChild(dt); dl.appendChild(dd);
+    }
+    card.appendChild(dl);
+    wrap.appendChild(card);
+  }
+  return wrap;
+}
+
+function makeLink(href, text) {
+  const a = document.createElement("a");
+  a.href = href;
+  a.target = "_blank";
+  a.rel = "noopener";
+  a.textContent = text;
+  return a;
 }
 
 init();
