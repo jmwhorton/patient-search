@@ -64,6 +64,8 @@ h2 { font-size: 1rem; margin: 0; font-weight: 600; }
   display: flex; justify-content: space-between; align-items: center; gap: 1rem;
 }
 .builder-actions { margin-top: 0.75rem; }
+.live-count { font-weight: 400; font-size: 0.85rem; color: var(--blue); margin-left: 0.5rem; }
+.live-count.loading { color: var(--muted); }
 .status { color: var(--muted); font-size: 0.85rem; }
 .toggle { display: inline-flex; align-items: center; gap: 0.4rem; font-size: 0.85rem; color: var(--muted); cursor: pointer; }
 .toggle em { font-style: normal; color: #9ca3af; }
@@ -115,6 +117,28 @@ h2 { font-size: 1rem; margin: 0; font-weight: 600; }
 .rule .remove { background: #fff; border: 1px solid var(--border); width: 1.75rem; height: 1.75rem; border-radius: 3px; cursor: pointer; }
 .rule .nest   { background: #fff; border: 1px solid var(--border); width: 1.75rem; height: 1.75rem; border-radius: 3px; cursor: pointer; }
 
+/* Enum "In list" / "Not in list" multi-value picker */
+.rule .value.value-multi { padding: 0; position: relative; }
+.multi-toggle {
+  width: 100%; text-align: left; padding: 0.4rem 0.5rem;
+  border: 2px solid var(--blue); border-radius: 4px;
+  background: #fff; font-size: 0.85rem; cursor: pointer;
+}
+.multi-toggle:hover { background: #f3f4f6; }
+.enum-multi-popover {
+  position: absolute; top: 100%; left: 0; margin-top: 4px; z-index: 20;
+  background: #fff; border: 1px solid var(--border); border-radius: 6px;
+  box-shadow: 0 4px 12px rgba(0,0,0,0.12); padding: 0.35rem;
+  min-width: 240px; max-height: 220px; overflow-y: auto;
+}
+.enum-multi-row {
+  display: flex; align-items: center; gap: 0.4rem;
+  padding: 0.25rem 0.4rem; font-size: 0.82rem; cursor: pointer;
+  border-radius: 4px; white-space: nowrap;
+}
+.enum-multi-row:hover { background: #f3f4f6; }
+.enum-multi-loading, .enum-multi-empty { padding: 0.4rem; color: var(--muted); font-size: 0.82rem; }
+
 .add-row { margin: 0.5rem 0; display: flex; gap: 0.5rem; }
 
 .btn {
@@ -139,12 +163,45 @@ td.checkmark { text-align: center; }
 .checkmark.yes { color: var(--green); font-weight: 700; }
 .checkmark.no { color: #ccc; }
 
-.result-count { color: var(--muted); font-size: 0.85rem; }
+.result-count { display: flex; align-items: center; gap: 0.75rem; color: var(--muted); font-size: 0.85rem; }
+
+/* Query summary — human-readable recap of what produced the current results */
+.query-summary {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem;
+  margin: 0.5rem 0 0.75rem; font-size: 0.85rem;
+}
+.query-summary.empty { color: var(--muted); font-style: italic; }
+.qs-label { color: var(--muted); font-weight: 600; margin-right: 0.1rem; }
+.qs-group { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; }
+.qs-group-nested {
+  border: 1px dashed var(--border); border-radius: 8px;
+  padding: 0.3rem 0.55rem; background: #fbfbfe;
+}
+.qs-connector {
+  font-size: 0.68rem; font-weight: 700; text-transform: uppercase;
+  color: var(--muted); letter-spacing: 0.03em;
+}
+.qs-chip {
+  background: #eef2ff; color: #3730a3; border: 1px solid #c7d2fe;
+  border-radius: 999px; padding: 0.15rem 0.65rem; white-space: nowrap;
+}
+.qs-chip-muted { background: #f3f4f6; color: var(--muted); border-color: var(--border); }
+#select-all-matches { cursor: pointer; }
+.manifest-status { text-align: right; margin-top: 0.25rem; }
 .pager { justify-content: center; margin-top: 0.5rem; }
 #page-info { color: var(--muted); font-size: 0.85rem; padding: 0 0.5rem; }
 
 /* Selection */
-.select-col { width: 1.5rem; }
+.select-col { width: 1.5rem; position: relative; }
+.select-all-popover {
+  position: absolute; top: 100%; left: 0; margin-top: 4px; z-index: 20;
+  display: flex; flex-direction: column; gap: 0.35rem;
+  background: #fff; border: 1px solid var(--border); border-radius: 6px;
+  box-shadow: 0 4px 12px rgba(0,0,0,0.12); padding: 0.6rem; width: 220px;
+  white-space: normal; text-transform: none; font-weight: 400; cursor: default;
+}
+.select-all-popover-label { font-size: 0.78rem; color: var(--muted); }
+.select-all-popover .btn { text-align: left; font-size: 0.8rem; }
 td.select-cell { text-align: center; padding: 0.3rem 0.2rem; }
 .patient-check, .collection-check { cursor: pointer; margin: 0; }
 .selection-info { color: var(--blue); font-weight: 600; }

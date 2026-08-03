@@ -138,6 +138,26 @@ def harvest_snapshot(db: sqlite3.Connection) -> None:
     )
     dois = _read_ro(SNAPSHOT_DB, "SELECT doi, tcia_short_name, title FROM agent_datacite_dois")
 
+    # One real downloadable file per dataset (first listed), for manifest generation
+    # to fall back on when a selection has no per-series/per-file URL of its own —
+    # an actual download (CSV/XLSX/ZIP/.tcia), unlike `link` which is a browse page.
+    downloads = _read_ro(
+        SNAPSHOT_DB,
+        """
+        SELECT short_title, download_url
+        FROM agent_current_downloads
+        WHERE COALESCE(download_url, '') != ''
+        ORDER BY download_row_id
+        """,
+    )
+    if not downloads.empty:
+        first_download = downloads.drop_duplicates(subset=["short_title"], keep="first").rename(
+            columns={"download_url": "primary_download_url"}
+        )
+        datasets = datasets.merge(first_download, on="short_title", how="left")
+    else:
+        datasets["primary_download_url"] = None
+
     datasets["doi_norm"] = datasets["doi"].fillna("").str.lower().str.strip()
     datasets["collection_key"] = datasets["short_title"].map(_key_collection)
     dois["doi_norm"] = dois["doi"].fillna("").str.lower().str.strip()
@@ -153,13 +173,24 @@ def harvest_idc(db: sqlite3.Connection) -> None:
 
     idx = IDCClient.client().index
     keep = [
-        "collection_id", "PatientID", "source_DOI",
+        "collection_id", "PatientID", "SeriesInstanceUID", "source_DOI",
         "PatientAge", "PatientSex", "BodyPartExamined", "Modality",
         "license_short_name",
     ]
     df = idx[keep].copy()
     df["PatientAge_years"] = df["PatientAge"].map(_norm_age)
     df["source_DOI_norm"] = df["source_DOI"].fillna("").str.lower().str.strip()
+
+    # One row per series — the grain manifest generation needs to resolve a
+    # (collection, patient) selection down to downloadable SeriesInstanceUIDs.
+    print("[idc] writing per-series rows for manifest generation", flush=True)
+    series = (
+        df[["collection_id", "PatientID", "source_DOI_norm", "SeriesInstanceUID"]]
+        .dropna(subset=["SeriesInstanceUID"])
+        .drop_duplicates()
+        .rename(columns={"source_DOI_norm": "source_doi"})
+    )
+    _write(series, "idc_series", db)
 
     # Group by (collection_id, PatientID, source_DOI): IDC tags source_DOI per
     # series, so one IDC collection carries several DOIs (a base collection plus
@@ -171,7 +202,8 @@ def harvest_idc(db: sqlite3.Connection) -> None:
     agg = (
         df.groupby(["collection_id", "PatientID", "source_DOI_norm"], dropna=False)
         .agg(
-            age_years=("PatientAge_years", "max"),
+            age_min=("PatientAge_years", "min"),
+            age_max=("PatientAge_years", "max"),
             sex=("PatientSex", _first),
             body_parts=("BodyPartExamined", _join_uniq),
             modalities=("Modality", _join_uniq),
@@ -197,7 +229,7 @@ def harvest_pathdb(db: sqlite3.Connection) -> None:
     df = _read_ro(
         PATHOLOGY_DB,
         """
-        SELECT short_title, patient_id, species, cancer_type, cancer_location, modality
+        SELECT short_title, patient_id, species, cancer_type, cancer_location, modality, wsiimage_url
         FROM pathdb_slide_crosswalk
         WHERE COALESCE(patient_id, '') != ''
         """,
@@ -208,14 +240,20 @@ def harvest_pathdb(db: sqlite3.Connection) -> None:
             SNAPSHOT_DB,
             """
             SELECT collection AS short_title, patient_id, species,
-                   cancer_type, cancer_location, modality
+                   cancer_type, cancer_location, modality, wsiimage_url
             FROM agent_pathdb_slides
             WHERE COALESCE(patient_id, '') != ''
             """,
         )
     if df.empty:
         _write(df.assign(collection_key=None, patient_id_norm=None), "pathdb_patients", db)
+        _write(pd.DataFrame(columns=["short_title", "patient_id", "wsiimage_url"]), "pathdb_slides", db)
         return
+
+    # Per-slide direct image URLs — a real downloadable file, for manifest
+    # generation to use when a selected pathology patient has no DICOM series.
+    slides = df[df["wsiimage_url"].fillna("") != ""][["short_title", "patient_id", "wsiimage_url"]].drop_duplicates()
+    _write(slides, "pathdb_slides", db)
 
     agg = (
         df.groupby(["short_title", "patient_id"], dropna=False)
@@ -240,14 +278,22 @@ def harvest_nifti(db: sqlite3.Connection) -> None:
     df = _read_ro(
         NIFTI_DB,
         """
-        SELECT short_title, subject_id, source_doi, modality, body_part_examined
+        SELECT short_title, subject_id, source_doi, modality, body_part_examined, series_instance_uid
         FROM agent_nifti_files
         WHERE COALESCE(subject_id, '') != ''
         """,
     )
     if df.empty:
         _write(df.assign(collection_key=None, patient_id_norm=None), "nifti_patients", db)
+        _write(pd.DataFrame(columns=["short_title", "subject_id", "series_instance_uid"]), "nifti_series", db)
         return
+
+    # Per-file DICOM series UIDs, where the sidecar sourced them from real metadata
+    # (most NIfTI submissions have none — files are non-DICOM — but some do).
+    series = df[df["series_instance_uid"].fillna("") != ""][
+        ["short_title", "subject_id", "series_instance_uid"]
+    ].drop_duplicates()
+    _write(series, "nifti_series", db)
 
     agg = (
         df.groupby(["short_title", "subject_id"], dropna=False)
@@ -282,7 +328,7 @@ def harvest_controlled(db: sqlite3.Connection) -> None:
         SELECT short_title, route_system,
                COALESCE(NULLIF(participant_id, ''), patient_id) AS patient_id,
                patient_age, patient_sex, race, ethnicity, species_description,
-               diagnosis, modality, body_part_examined
+               diagnosis, modality, body_part_examined, series_instance_uid
         FROM agent_controlled_files
         WHERE COALESCE(NULLIF(participant_id, ''), patient_id) IS NOT NULL
           AND COALESCE(NULLIF(participant_id, ''), patient_id) != ''
@@ -290,14 +336,25 @@ def harvest_controlled(db: sqlite3.Connection) -> None:
     )
     if df.empty:
         _write(df.assign(collection_key=None, patient_id_norm=None), "controlled_patients", db)
+        _write(pd.DataFrame(columns=["short_title", "patient_id", "series_instance_uid"]), "controlled_series", db)
         return
+
+    # Per-file DICOM series UIDs. The public sidecar carries these even though the
+    # pixel data itself is authorization-gated, so manifest generation can still
+    # emit real SeriesInstanceUIDs for a controlled-access selection (the retriever
+    # will need the user's TCIA credentials to actually fetch them).
+    series = df[df["series_instance_uid"].fillna("") != ""][
+        ["short_title", "patient_id", "series_instance_uid"]
+    ].drop_duplicates()
+    _write(series, "controlled_series", db)
 
     df["age_years"] = df["patient_age"].map(_norm_age)
     agg = (
         df.groupby(["short_title", "patient_id"], dropna=False)
         .agg(
             route_system=("route_system", _first),
-            age_years=("age_years", "max"),
+            age_min=("age_years", "min"),
+            age_max=("age_years", "max"),
             sex=("patient_sex", _first),
             race=("race", _first),
             ethnicity=("ethnicity", _first),
@@ -312,6 +369,74 @@ def harvest_controlled(db: sqlite3.Connection) -> None:
     agg["collection_key"] = agg["short_title"].map(_key_collection)
     agg["patient_id_norm"] = agg["patient_id"].map(_key_pid)
     _write(agg, "controlled_patients", db)
+
+
+# ---------- NBIA metadata digests (real per-series PatientID<->SeriesInstanceUID) ----------
+
+def harvest_nbia_digests(db: sqlite3.Connection) -> None:
+    """Mine per-series PatientID/SeriesInstanceUID rows from NBIA metadata digests.
+
+    Many TCIA dataset downloads ship a companion "*-nbia-digest.xlsx" alongside
+    their .tcia manifest — a per-series report (PatientID, Collection,
+    SeriesInstanceUID, StudyDate, ...). This is real series-to-patient ground
+    truth for collections IDC/PathDB/NIfTI/controlled don't otherwise cover
+    (mined analysis-results, NCTN trial primaries, etc.) — `manifest_extract`
+    only recovers a patient-ID column from the plain subject-list manifest, never
+    a SeriesInstanceUID, so this closes that gap wherever a digest exists.
+    """
+    from manifest_extract import _rows_from_xlsx, fetch
+
+    digests = _read_ro(
+        SNAPSHOT_DB,
+        """
+        SELECT DISTINCT short_title, download_metadata
+        FROM agent_current_downloads
+        WHERE download_metadata LIKE '%nbia-digest.xlsx%'
+        """,
+    )
+    rows = []
+    ok = fail = 0
+    for short_title, url in digests.itertuples(index=False, name=None):
+        try:
+            body = fetch(url)
+            header, data_rows = _rows_from_xlsx(body)
+        except Exception as e:
+            fail += 1
+            print(f"[nbia-digest]  skip {short_title}: fetch/parse failed: {e!r}", flush=True)
+            continue
+
+        norm = [str(h or "").strip().lower() for h in header]
+        if "patientid" not in norm or "seriesinstanceuid" not in norm:
+            fail += 1
+            print(f"[nbia-digest]  skip {short_title}: no PatientID/SeriesInstanceUID column", flush=True)
+            continue
+        pid_i = norm.index("patientid")
+        uid_i = norm.index("seriesinstanceuid")
+
+        # Attribute rows only to the dataset the digest was actually published
+        # under (short_title) — never to the digest's own DICOM Collection field.
+        # For an annotation dataset (e.g. A091105-Tumor-Annotations, open/CC-BY),
+        # that field names the parent NCTN trial (e.g. A091105, controlled-access);
+        # registering these open annotation series under the controlled parent's
+        # collection would make series_by_collection hand out downloadable UIDs
+        # for a selection the UI labels "controlled", even though these particular
+        # series aren't gated — misleadingly implying the trial's imaging is open.
+        n = 0
+        for r in data_rows:
+            if pid_i >= len(r) or uid_i >= len(r):
+                continue
+            pid = (r[pid_i] or "").strip()
+            uid = (r[uid_i] or "").strip()
+            if not pid or not uid:
+                continue
+            rows.append((short_title, pid, uid))
+            n += 1
+        ok += 1
+        print(f"[nbia-digest]  {short_title}: {n} series rows", flush=True)
+
+    digest_df = pd.DataFrame(rows, columns=["short_title", "patient_id", "series_instance_uid"]).drop_duplicates()
+    _write(digest_df, "nbia_digest_series", db)
+    print(f"[nbia-digest] datasets parsed: {ok}, skipped: {fail}", flush=True)
 
 
 # ---------- analysis-result subject manifests ----------
@@ -593,7 +718,7 @@ def build_unified(db: sqlite3.Connection) -> None:
     # Stubs so a partial harvest still builds.
     _ensure_stub(db, "idc_patients", """
         CREATE TABLE idc_patients (
-            collection_id TEXT, PatientID TEXT, age_years INTEGER, sex TEXT,
+            collection_id TEXT, PatientID TEXT, age_min INTEGER, age_max INTEGER, sex TEXT,
             body_parts TEXT, modalities TEXT, source_doi TEXT, license TEXT,
             series_count INTEGER, patient_id_norm TEXT
         );""")
@@ -610,7 +735,7 @@ def build_unified(db: sqlite3.Connection) -> None:
         );""")
     _ensure_stub(db, "controlled_patients", """
         CREATE TABLE controlled_patients (
-            short_title TEXT, patient_id TEXT, route_system TEXT, age_years INTEGER,
+            short_title TEXT, patient_id TEXT, route_system TEXT, age_min INTEGER, age_max INTEGER,
             sex TEXT, race TEXT, ethnicity TEXT, species TEXT, diagnosis TEXT,
             modalities TEXT, body_parts TEXT, file_count INTEGER,
             collection_key TEXT, patient_id_norm TEXT
@@ -629,6 +754,26 @@ def build_unified(db: sqlite3.Connection) -> None:
     _ensure_stub(db, "manifest_patients", """
         CREATE TABLE manifest_patients (
             short_title TEXT, patient_id TEXT, collection_key TEXT, patient_id_norm TEXT
+        );""")
+    _ensure_stub(db, "idc_series", """
+        CREATE TABLE idc_series (
+            collection_id TEXT, PatientID TEXT, source_doi TEXT, SeriesInstanceUID TEXT
+        );""")
+    _ensure_stub(db, "controlled_series", """
+        CREATE TABLE controlled_series (
+            short_title TEXT, patient_id TEXT, series_instance_uid TEXT
+        );""")
+    _ensure_stub(db, "nifti_series", """
+        CREATE TABLE nifti_series (
+            short_title TEXT, subject_id TEXT, series_instance_uid TEXT
+        );""")
+    _ensure_stub(db, "pathdb_slides", """
+        CREATE TABLE pathdb_slides (
+            short_title TEXT, patient_id TEXT, wsiimage_url TEXT
+        );""")
+    _ensure_stub(db, "nbia_digest_series", """
+        CREATE TABLE nbia_digest_series (
+            short_title TEXT, patient_id TEXT, series_instance_uid TEXT
         );""")
 
     # Map each dataset DOI -> its WordPress dataset. IDC tags source_DOI per
@@ -652,6 +797,75 @@ def build_unified(db: sqlite3.Connection) -> None:
         FROM ranked WHERE rn = 1;
     """)
 
+    # Per-series lookup for manifest generation: resolves every source that
+    # carries a real DICOM SeriesInstanceUID (IDC, controlled-access, and the
+    # small slice of NIfTI sourced from real metadata) down to the same
+    # `collection` display value and `patient_id_norm` key used in `patients`,
+    # so a UI selection of (patient_id, collection) can look up its series
+    # directly regardless of which source it came from.
+    db.executescript("""
+        DROP TABLE IF EXISTS series_by_collection;
+        CREATE TABLE series_by_collection AS
+        SELECT
+            COALESCE(dm.short_title, i.collection_id) AS collection,
+            UPPER(TRIM(i.PatientID)) AS patient_id_norm,
+            i.SeriesInstanceUID AS series_instance_uid
+        FROM idc_series i
+        LEFT JOIN dataset_by_doi dm ON dm.doi_norm = i.source_doi
+        WHERE UPPER(TRIM(i.PatientID)) != ''
+          AND i.SeriesInstanceUID IS NOT NULL AND i.SeriesInstanceUID != ''
+
+        UNION
+
+        SELECT
+            c.short_title AS collection,
+            UPPER(TRIM(c.patient_id)) AS patient_id_norm,
+            c.series_instance_uid AS series_instance_uid
+        FROM controlled_series c
+        WHERE UPPER(TRIM(c.patient_id)) != ''
+          AND c.series_instance_uid IS NOT NULL AND c.series_instance_uid != ''
+
+        UNION
+
+        SELECT
+            n.short_title AS collection,
+            UPPER(TRIM(n.subject_id)) AS patient_id_norm,
+            n.series_instance_uid AS series_instance_uid
+        FROM nifti_series n
+        WHERE UPPER(TRIM(n.subject_id)) != ''
+          AND n.series_instance_uid IS NOT NULL AND n.series_instance_uid != ''
+
+        UNION
+
+        SELECT
+            d.short_title AS collection,
+            UPPER(TRIM(d.patient_id)) AS patient_id_norm,
+            d.series_instance_uid AS series_instance_uid
+        FROM nbia_digest_series d
+        WHERE UPPER(TRIM(d.patient_id)) != ''
+          AND d.series_instance_uid IS NOT NULL AND d.series_instance_uid != '';
+
+        CREATE INDEX IF NOT EXISTS idx_series_lookup
+            ON series_by_collection(collection, patient_id_norm);
+    """)
+
+    # Per-slide direct image URLs (PathDB) — a real downloadable file, used as the
+    # manifest fallback for a selected patient with no DICOM series at all.
+    db.executescript("""
+        DROP TABLE IF EXISTS image_url_by_collection;
+        CREATE TABLE image_url_by_collection AS
+        SELECT
+            p.short_title AS collection,
+            UPPER(TRIM(p.patient_id)) AS patient_id_norm,
+            p.wsiimage_url AS image_url
+        FROM pathdb_slides p
+        WHERE UPPER(TRIM(p.patient_id)) != ''
+          AND p.wsiimage_url IS NOT NULL AND p.wsiimage_url != '';
+
+        CREATE INDEX IF NOT EXISTS idx_image_url_lookup
+            ON image_url_by_collection(collection, patient_id_norm);
+    """)
+
     # One normalized row per patient-source contribution. `collection_key` and
     # `patient_id_norm` are the union key; NULL keys are dropped (unmatchable).
     db.executescript("""
@@ -659,7 +873,7 @@ def build_unified(db: sqlite3.Connection) -> None:
         CREATE TABLE patient_source_rows (
             source TEXT, collection_key TEXT, collection_display TEXT,
             patient_id TEXT, patient_id_norm TEXT,
-            age_years INTEGER, sex TEXT, race TEXT, ethnicity TEXT, species TEXT,
+            age_min INTEGER, age_max INTEGER, sex TEXT, race TEXT, ethnicity TEXT, species TEXT,
             diagnosis TEXT, cancer_type TEXT, modalities TEXT, body_parts TEXT,
             source_doi TEXT, license TEXT, route_system TEXT
         );
@@ -674,7 +888,7 @@ def build_unified(db: sqlite3.Connection) -> None:
                         lower(replace(replace(replace(i.collection_id,'_',''),'-',''),' ',''))),
                COALESCE(dm.short_title, i.collection_id),
                i.PatientID, UPPER(TRIM(i.PatientID)),
-               i.age_years, i.sex, NULL, NULL, NULL,
+               i.age_min, i.age_max, i.sex, NULL, NULL, NULL,
                NULL, NULL, i.modalities, i.body_parts,
                i.source_doi, i.license, NULL
         FROM idc_patients i
@@ -685,7 +899,7 @@ def build_unified(db: sqlite3.Connection) -> None:
         INSERT INTO patient_source_rows
         SELECT 'pathdb', p.collection_key, p.short_title,
                p.patient_id, p.patient_id_norm,
-               NULL, NULL, NULL, NULL, p.species,
+               NULL, NULL, NULL, NULL, NULL, p.species,
                NULL, p.cancer_type, p.modalities, NULL,
                NULL, NULL, NULL
         FROM pathdb_patients p
@@ -695,7 +909,7 @@ def build_unified(db: sqlite3.Connection) -> None:
         INSERT INTO patient_source_rows
         SELECT 'nifti', n.collection_key, n.short_title,
                n.patient_id, n.patient_id_norm,
-               NULL, NULL, NULL, NULL, NULL,
+               NULL, NULL, NULL, NULL, NULL, NULL,
                NULL, NULL, n.modalities, n.body_parts,
                n.source_doi, NULL, NULL
         FROM nifti_patients n
@@ -705,7 +919,7 @@ def build_unified(db: sqlite3.Connection) -> None:
         INSERT INTO patient_source_rows
         SELECT 'controlled', c.collection_key, c.short_title,
                c.patient_id, c.patient_id_norm,
-               c.age_years, c.sex, c.race, c.ethnicity, c.species,
+               c.age_min, c.age_max, c.sex, c.race, c.ethnicity, c.species,
                c.diagnosis, NULL, c.modalities, c.body_parts,
                NULL, NULL, c.route_system
         FROM controlled_patients c
@@ -717,7 +931,7 @@ def build_unified(db: sqlite3.Connection) -> None:
         INSERT INTO patient_source_rows
         SELECT 'manifest', m.collection_key, m.short_title,
                m.patient_id, m.patient_id_norm,
-               NULL, NULL, NULL, NULL, NULL,
+               NULL, NULL, NULL, NULL, NULL, NULL,
                NULL, NULL, NULL, NULL,
                NULL, NULL, NULL
         FROM manifest_patients m
@@ -744,9 +958,14 @@ def build_unified(db: sqlite3.Connection) -> None:
                 MAX(CASE WHEN r.source='idc' THEN r.patient_id END)   AS idc_patient_id,
                 COALESCE(MAX(CASE WHEN r.source='idc' THEN r.patient_id END),
                          MAX(r.patient_id))                           AS patient_id,
-                -- age/sex: IDC (DICOM) first, then controlled
-                COALESCE(MAX(CASE WHEN r.source='idc' THEN r.age_years END),
-                         MAX(CASE WHEN r.source='controlled' THEN r.age_years END)) AS age_years,
+                -- age/sex: IDC (DICOM) first, then controlled. Keep the min and
+                -- max of whichever source wins so patients scanned/observed at
+                -- different ages within that source can be shown as a range
+                -- (e.g. "40-45") instead of collapsing to a single value.
+                MIN(CASE WHEN r.source='idc' THEN r.age_min END) AS idc_age_min,
+                MAX(CASE WHEN r.source='idc' THEN r.age_max END) AS idc_age_max,
+                MIN(CASE WHEN r.source='controlled' THEN r.age_min END) AS controlled_age_min,
+                MAX(CASE WHEN r.source='controlled' THEN r.age_max END) AS controlled_age_max,
                 COALESCE(MAX(CASE WHEN r.source='idc' THEN r.sex END),
                          MAX(CASE WHEN r.source='controlled' THEN r.sex END))       AS src_sex,
                 MAX(r.race)          AS src_race,
@@ -771,7 +990,9 @@ def build_unified(db: sqlite3.Connection) -> None:
             CASE WHEN s.short_title IS NOT NULL THEN 1 ELSE 0 END AS in_tcia,
             a.in_idc, a.in_pathdb, a.in_nifti, a.in_controlled, a.in_manifest,
             CASE WHEN cda.subject_id IS NOT NULL THEN 1 ELSE 0 END AS in_cda,
-            a.age_years,
+            COALESCE(a.idc_age_max, a.controlled_age_max)  AS age_years,
+            COALESCE(a.idc_age_min, a.controlled_age_min)  AS age_min,
+            COALESCE(a.idc_age_max, a.controlled_age_max)  AS age_max,
             COALESCE(a.src_sex, cda.observation_sex)       AS sex,
             COALESCE(a.src_race, cda.race)                 AS race,
             COALESCE(a.src_ethnicity, cda.ethnicity)       AS ethnicity,
@@ -900,6 +1121,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="Mine subject IDs from analysis-result public CSV/XLSX manifests")
     ap.add_argument("--manifest-collections", action="store_true",
                     help="Also try patientless primary collections when mining manifests")
+    ap.add_argument("--nbia-digests", action="store_true",
+                    help="Mine per-series PatientID/SeriesInstanceUID from NBIA metadata digest XLSX files")
     ap.add_argument("--cda", action="store_true")
     ap.add_argument("--unified", action="store_true")
     ap.add_argument(
@@ -919,11 +1142,14 @@ def main(argv: list[str] | None = None) -> int:
     do_nifti = args.all or args.nifti
     do_controlled = args.all or args.controlled
     do_manifests = args.all or args.manifests
+    do_nbia_digests = args.all or args.nbia_digests
     do_cda = args.all or args.cda
     do_uni = args.all or args.unified
 
-    if not any([do_snap, do_idc, do_pathdb, do_nifti, do_controlled, do_manifests, do_cda, do_uni]):
-        ap.error("nothing to do (use --all or --snapshot/--idc/--pathdb/--nifti/--controlled/--manifests/--cda/--unified)")
+    if not any([do_snap, do_idc, do_pathdb, do_nifti, do_controlled, do_manifests,
+                do_nbia_digests, do_cda, do_uni]):
+        ap.error("nothing to do (use --all or --snapshot/--idc/--pathdb/--nifti/--controlled/"
+                 "--manifests/--nbia-digests/--cda/--unified)")
 
     db = _connect(PROTO_DB)
     try:
@@ -939,6 +1165,8 @@ def main(argv: list[str] | None = None) -> int:
             harvest_controlled(db)
         if do_manifests:
             harvest_manifests(db, include_collections=args.manifest_collections)
+        if do_nbia_digests:
+            harvest_nbia_digests(db)
         if do_cda:
             harvest_cda(db, args.cda_sources.split(","), args.cda_limit)
         if do_uni:
