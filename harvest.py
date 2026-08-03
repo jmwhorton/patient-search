@@ -34,8 +34,14 @@ import sqlite3
 import sys
 import time
 from contextlib import closing
+from pathlib import Path
 
 import pandas as pd
+
+# Ensure local imports (for config.py) resolve even when launched outside this directory.
+APP_DIR = Path(__file__).resolve().parent
+if str(APP_DIR) not in sys.path:
+    sys.path.insert(0, str(APP_DIR))
 
 from config import CONTROLLED_DB, NIFTI_DB, PATHOLOGY_DB, PROTO_DB, SNAPSHOT_DB
 
@@ -650,6 +656,19 @@ def build_unified(db: sqlite3.Connection) -> None:
         )
         SELECT doi_norm, short_title, collection_key, access_level
         FROM ranked WHERE rn = 1;
+
+        DROP TABLE IF EXISTS idc_verified_keys;
+        CREATE TABLE idc_verified_keys AS
+        SELECT DISTINCT
+               COALESCE(dm.collection_key,
+                        lower(replace(replace(replace(i.collection_id,'_',''),'-',''),' ',''))) AS collection_key,
+               UPPER(TRIM(i.PatientID)) AS patient_id_norm
+        FROM idc_patients i
+        LEFT JOIN dataset_by_doi dm ON dm.doi_norm = i.source_doi
+        WHERE UPPER(TRIM(i.PatientID)) != '';
+
+        CREATE INDEX IF NOT EXISTS idx_idc_verified_keys
+            ON idc_verified_keys(collection_key, patient_id_norm);
     """)
 
     # One normalized row per patient-source contribution. `collection_key` and
@@ -724,10 +743,12 @@ def build_unified(db: sqlite3.Connection) -> None:
         WHERE m.collection_key IS NOT NULL AND m.patient_id_norm IS NOT NULL;
     """)
 
-    # Collapse to one row per (collection_key, patient_id_norm). Per-source
-    # presence flags survive the collapse; demographics use a documented
-    # precedence (IDC first for DICOM-authoritative age/sex; controlled/CDA add
-    # clinical fields IDC lacks). CDA is joined only via the IDC PatientID bridge.
+    # Collapse to one row per (collection_key, patient_id_norm). Non-IDC source
+    # flags survive the collapse; `in_idc` is computed from verified IDC
+    # membership keys so non-IDC rows can still be marked as present in IDC.
+    # Demographics use a documented precedence (IDC first for DICOM-authoritative
+    # age/sex; controlled/CDA add clinical fields IDC lacks). CDA is joined only
+    # via the IDC PatientID bridge.
     db.executescript("""
         DROP TABLE IF EXISTS patients;
         CREATE TABLE patients AS
@@ -735,7 +756,6 @@ def build_unified(db: sqlite3.Connection) -> None:
             SELECT
                 r.collection_key,
                 r.patient_id_norm,
-                MAX(CASE WHEN r.source='idc'        THEN 1 ELSE 0 END) AS in_idc,
                 MAX(CASE WHEN r.source='pathdb'     THEN 1 ELSE 0 END) AS in_pathdb,
                 MAX(CASE WHEN r.source='nifti'      THEN 1 ELSE 0 END) AS in_nifti,
                 MAX(CASE WHEN r.source='controlled' THEN 1 ELSE 0 END) AS in_controlled,
@@ -769,7 +789,8 @@ def build_unified(db: sqlite3.Connection) -> None:
             a.idc_patient_id,
             l.cda_subject_id                               AS cda_subject_id,
             CASE WHEN s.short_title IS NOT NULL THEN 1 ELSE 0 END AS in_tcia,
-            a.in_idc, a.in_pathdb, a.in_nifti, a.in_controlled, a.in_manifest,
+            CASE WHEN iv.patient_id_norm IS NOT NULL THEN 1 ELSE 0 END AS in_idc,
+            a.in_pathdb, a.in_nifti, a.in_controlled, a.in_manifest,
             CASE WHEN cda.subject_id IS NOT NULL THEN 1 ELSE 0 END AS in_cda,
             a.age_years,
             COALESCE(a.src_sex, cda.observation_sex)       AS sex,
@@ -793,6 +814,9 @@ def build_unified(db: sqlite3.Connection) -> None:
             s.access_level
         FROM agg a
         LEFT JOIN snapshot_datasets s ON s.collection_key = a.collection_key
+                LEFT JOIN idc_verified_keys iv
+                    ON iv.collection_key = a.collection_key
+                 AND iv.patient_id_norm = a.patient_id_norm
         LEFT JOIN cda_idc_link l  ON l.idc_patient_id = a.idc_patient_id
         LEFT JOIN cda_subjects cda ON cda.subject_id = l.cda_subject_id;
     """)
@@ -817,10 +841,21 @@ def build_unified(db: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_patients_manifest   ON patients(in_manifest);
         CREATE INDEX IF NOT EXISTS idx_patients_patient    ON patients(patient_id);
     """)
+    idc_keys = db.execute("SELECT COUNT(*) FROM idc_verified_keys").fetchone()[0]
     n = db.execute("SELECT COUNT(*) FROM patients").fetchone()[0]
     distinct = db.execute("SELECT COUNT(DISTINCT patient_id) FROM patients").fetchone()[0]
+    verified_non_source = db.execute(
+        """
+        SELECT COUNT(*)
+        FROM patients
+        WHERE in_idc = 1
+          AND (patient_sources IS NULL OR patient_sources NOT LIKE '%idc%')
+        """
+    ).fetchone()[0]
+    print(f"[unified] verified IDC key pairs:             {idc_keys:,}", flush=True)
     print(f"[unified] patient-collection memberships (rows): {n:,}", flush=True)
     print(f"[unified] distinct patients (by PatientID):      {distinct:,}", flush=True)
+    print(f"[unified] verified IDC rows from non-IDC source: {verified_non_source:,}", flush=True)
     for src in ("in_idc", "in_pathdb", "in_nifti", "in_controlled", "in_manifest", "in_cda", "in_tcia"):
         c = db.execute(f"SELECT COUNT(*) FROM patients WHERE {src}=1").fetchone()[0]
         print(f"[unified]   {src}: {c:,}", flush=True)
