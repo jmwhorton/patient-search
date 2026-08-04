@@ -10,10 +10,17 @@ import csv
 import io
 import re
 import sqlite3
+import sys
 from contextlib import closing
 from datetime import datetime, timezone
+from pathlib import Path
 
 from flask import Flask, g, jsonify, render_template, request
+
+# Ensure local imports (for config.py) resolve even when launched outside this directory.
+APP_DIR = Path(__file__).resolve().parent
+if str(APP_DIR) not in sys.path:
+    sys.path.insert(0, str(APP_DIR))
 
 from config import PROTO_DB
 
