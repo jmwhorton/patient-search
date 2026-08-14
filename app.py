@@ -57,6 +57,7 @@ FIELDS = {
     "in_idc":            {"label": "In IDC (imaging)",  "type": "bool", "ops": BOOL_OPS, "column": "in_idc"},
     "in_pathdb":         {"label": "In PathDB (pathology)", "type": "bool", "ops": BOOL_OPS, "column": "in_pathdb"},
     "in_nifti":          {"label": "In NIfTI",          "type": "bool", "ops": BOOL_OPS, "column": "in_nifti"},
+    "in_nbia_digest":    {"label": "In NBIA digest",    "type": "bool", "ops": BOOL_OPS, "column": "in_nbia_digest"},
     "in_controlled":     {"label": "In controlled-access", "type": "bool", "ops": BOOL_OPS, "column": "in_controlled"},
     "in_manifest":       {"label": "In manifest (analysis-result)", "type": "bool", "ops": BOOL_OPS, "column": "in_manifest"},
     "in_cda":            {"label": "In CDA",            "type": "bool", "ops": BOOL_OPS, "column": "in_cda"},
@@ -66,7 +67,7 @@ DEFAULT_COLUMNS = [
     "patient_id", "collection", "patient_collection_count", "in_tcia", "sex",
     "age_years", "race", "ethnicity", "species", "diagnosis", "cancer_type",
     "stage", "modalities", "patient_sources", "in_idc", "in_pathdb", "in_nifti",
-    "in_controlled", "in_manifest", "in_cda", "access_level",
+    "in_nbia_digest", "in_controlled", "in_manifest", "in_cda", "access_level",
 ]
 
 
@@ -267,6 +268,7 @@ def api_stats():
         ("in_idc", "SELECT COUNT(*) AS n FROM patients WHERE in_idc = 1"),
         ("in_pathdb", "SELECT COUNT(*) AS n FROM patients WHERE in_pathdb = 1"),
         ("in_nifti", "SELECT COUNT(*) AS n FROM patients WHERE in_nifti = 1"),
+        ("in_nbia_digest", "SELECT COUNT(*) AS n FROM patients WHERE in_nbia_digest = 1"),
         ("in_controlled", "SELECT COUNT(*) AS n FROM patients WHERE in_controlled = 1"),
         ("in_manifest", "SELECT COUNT(*) AS n FROM patients WHERE in_manifest = 1"),
         ("in_cda", "SELECT COUNT(*) AS n FROM patients WHERE in_cda = 1"),

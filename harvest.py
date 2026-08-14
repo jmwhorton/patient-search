@@ -3,6 +3,7 @@
 Run from inside the patient-search directory:
     python harvest.py --all
     python harvest.py --idc          # just IDC imaging patients
+    python harvest.py --nbia-digests # just NBIA digest PatientID/SeriesUID rows
     python harvest.py --pathdb       # just PathDB pathology patients
     python harvest.py --nifti        # just NIfTI (submitter) patients
     python harvest.py --controlled   # just controlled-access patients
@@ -12,8 +13,8 @@ Run from inside the patient-search directory:
 The unified `patients` table is a UNION over every patient source, keyed on
 (collection short_title, normalized patient_id) — NOT a left-join off IDC. The
 WordPress allowlist (snapshot_datasets) is the authority for which collections
-are TCIA-published; patients are unioned in from IDC, PathDB, NIfTI, and the
-controlled-access metadata, then enriched with CDA harmonized diagnosis.
+are TCIA-published; patients are unioned in from IDC, NBIA digests, PathDB,
+NIfTI, and controlled-access metadata, then enriched with CDA diagnosis.
 
 Sources by locality:
     - snapshot / PathDB / controlled / NIfTI : local SQLite (cache/*.sqlite)
@@ -127,6 +128,44 @@ def _first(series):
 
 def _join_uniq(series):
     return "|".join(sorted({v.strip() for v in series if isinstance(v, str) and v.strip()})) or None
+
+
+_URL_RE = re.compile(r"https?://[^\s'\"<>]+", re.I)
+_MANIFEST_EXT_RE = re.compile(r"\.(csv|xlsx|xls)(\?|$)", re.I)
+_NBIA_DIGEST_RE = re.compile(r"nbia-digest[^\s'\"<>]*\.xls(?:x)?(\?|$)", re.I)
+
+
+def _extract_http_urls(blob: object) -> list[str]:
+    if not isinstance(blob, str) or not blob.strip():
+        return []
+    found: list[str] = []
+    text = blob.strip()
+    if text.lower().startswith(("http://", "https://")):
+        found.append(text)
+    found.extend(m.group(0) for m in _URL_RE.finditer(blob))
+
+    urls: list[str] = []
+    seen: set[str] = set()
+    for raw in found:
+        url = raw.strip().strip("\"'()[]{}<>,;")
+        if url and url not in seen:
+            seen.add(url)
+            urls.append(url)
+    return urls
+
+
+def _candidate_urls(
+    download_url: object, download_metadata: object, pattern: re.Pattern[str]
+) -> list[tuple[str, str]]:
+    """Extract candidate URLs from both fields, tagged by source field."""
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for field_name, blob in (("download_url", download_url), ("download_metadata", download_metadata)):
+        for url in _extract_http_urls(blob):
+            if pattern.search(url) and url not in seen:
+                seen.add(url)
+                out.append((url, field_name))
+    return out
 
 
 # ---------- snapshot: the collection allowlist (the spine) ----------
@@ -326,7 +365,8 @@ def _known_patient_ids(db: sqlite3.Connection) -> set[str]:
     """Uppercased patient IDs already staged — used to score manifest columns."""
     known: set[str] = set()
     for table, col in [("idc_patients", "PatientID"), ("pathdb_patients", "patient_id"),
-                       ("nifti_patients", "patient_id"), ("controlled_patients", "patient_id")]:
+                       ("nifti_patients", "patient_id"), ("controlled_patients", "patient_id"),
+                       ("nbia_digest_series", "patient_id")]:
         if _table_exists(db, table):
             known.update(
                 str(r[0]).strip().upper()
@@ -336,11 +376,102 @@ def _known_patient_ids(db: sqlite3.Connection) -> set[str]:
     return known
 
 
+def harvest_nbia_digests(db: sqlite3.Connection) -> None:
+    """Harvest per-series PatientID links from NBIA digest CSV/XLS(X) files."""
+    from manifest_extract import extract_nbia_digest_series
+
+    print("[nbia-digest] scanning download metadata for digest files", flush=True)
+    datasets = _read_ro(
+        SNAPSHOT_DB,
+        """
+        SELECT d.short_title, dl.download_url, dl.download_metadata
+        FROM agent_datasets d
+        JOIN agent_current_downloads dl ON dl.short_title = d.short_title
+        WHERE d.hidden = 0
+          AND d.source IN ('collections', 'analysis-results')
+          AND (
+            lower(COALESCE(dl.download_url, '')) LIKE '%nbia-digest%.xlsx%'
+            OR lower(COALESCE(dl.download_url, '')) LIKE '%nbia-digest%.xls%'
+            OR lower(COALESCE(dl.download_metadata, '')) LIKE '%nbia-digest%.xlsx%'
+            OR lower(COALESCE(dl.download_metadata, '')) LIKE '%nbia-digest%.xls%'
+          )
+        """,
+    )
+
+    urls_by_dataset: dict[str, list[tuple[str, str]]] = {}
+    for short_title, download_url, download_metadata in datasets.itertuples(index=False, name=None):
+        candidates = _candidate_urls(download_url, download_metadata, _NBIA_DIGEST_RE)
+        if not candidates:
+            continue
+        bucket = urls_by_dataset.setdefault(short_title, [])
+        seen = {u for u, _ in bucket}
+        for url, field_name in candidates:
+            if url in seen:
+                continue
+            bucket.append((url, field_name))
+            seen.add(url)
+
+    rows = []
+    ok = fail = 0
+    for short_title, candidates in sorted(urls_by_dataset.items()):
+        chosen = None
+        chosen_url = None
+        chosen_field = None
+        for url, field_name in candidates:
+            res = extract_nbia_digest_series(url)
+            if res["error"] or not res["rows"]:
+                continue
+            if chosen is None or res["total"] > chosen["total"]:
+                chosen = res
+                chosen_url = url
+                chosen_field = field_name
+
+        if chosen is None:
+            fail += 1
+            print(f"[nbia-digest]  skip {short_title}: no usable digest rows in {len(candidates)} file(s)", flush=True)
+            continue
+
+        ok += 1
+        sheet = f", sheet='{chosen['sheet']}'" if chosen.get("sheet") else ""
+        print(
+            f"[nbia-digest]  {short_title}: {chosen['total']} rows "
+            f"(patient_col='{chosen['patient_column']}', series_col='{chosen['series_column']}'{sheet}, from={chosen_field})",
+            flush=True,
+        )
+        for item in chosen["rows"]:
+            rows.append(
+                (
+                    short_title,
+                    item["patient_id"],
+                    item["series_instance_uid"],
+                    chosen_url,
+                    chosen_field,
+                )
+            )
+
+    dig = pd.DataFrame(
+        rows,
+        columns=["short_title", "patient_id", "series_instance_uid", "source_url", "source_field"],
+    ).drop_duplicates()
+    if not dig.empty:
+        dig["collection_key"] = dig["short_title"].map(_key_collection)
+        dig["patient_id_norm"] = dig["patient_id"].map(_key_pid)
+        dig["series_instance_uid_norm"] = dig["series_instance_uid"].fillna("").map(lambda s: str(s).strip())
+    else:
+        dig = dig.assign(
+            collection_key=pd.Series(dtype=str),
+            patient_id_norm=pd.Series(dtype=str),
+            series_instance_uid_norm=pd.Series(dtype=str),
+        )
+    _write(dig, "nbia_digest_series", db)
+    print(f"[nbia-digest] datasets with rows: {ok}, skipped: {fail}", flush=True)
+
+
 def harvest_manifests(db: sqlite3.Connection, include_collections: bool = False) -> None:
     """Extract per-subject IDs from analysis-result datasets' public manifests.
 
     Annotation/derived datasets aren't ingested into IDC/PathDB/NIfTI, so their
-    patients never materialize. Each publishes a public CSV/XLSX subject manifest;
+    patients never materialize. Each publishes a public CSV/XLS(X) subject manifest;
     we fetch it, pick the patient-ID column by scoring (see manifest_extract), and
     add one membership row per (dataset, subject). Covers analysis-results by
     default; pass include_collections to also try patientless primary collections.
@@ -370,11 +501,18 @@ def harvest_manifests(db: sqlite3.Connection, include_collections: bool = False)
     datasets = _read_ro(
         SNAPSHOT_DB,
         f"""
-        SELECT d.short_title, d.source, dl.download_url
+                SELECT d.short_title, d.source, dl.download_url, dl.download_metadata
         FROM agent_datasets d
         JOIN agent_current_downloads dl ON dl.short_title = d.short_title
         WHERE d.hidden = 0 AND d.source IN {sources}
-          AND (dl.download_url LIKE '%.csv' OR dl.download_url LIKE '%.xlsx')
+                    AND (
+                        lower(COALESCE(dl.download_url, '')) LIKE '%.csv%'
+                        OR lower(COALESCE(dl.download_url, '')) LIKE '%.xlsx%'
+                        OR lower(COALESCE(dl.download_url, '')) LIKE '%.xls%'
+                        OR lower(COALESCE(dl.download_metadata, '')) LIKE '%.csv%'
+                        OR lower(COALESCE(dl.download_metadata, '')) LIKE '%.xlsx%'
+                        OR lower(COALESCE(dl.download_metadata, '')) LIKE '%.xls%'
+                    )
         """,
     )
     # Primary collections only get the manifest pass when no *primary* source
@@ -392,29 +530,39 @@ def harvest_manifests(db: sqlite3.Connection, include_collections: bool = False)
             covered_now = {r[0] for r in db.execute(
                 f"SELECT DISTINCT collection FROM patients WHERE in_tcia=1 AND ({pred})")}
 
-    # one dataset can have several CSV/XLSX downloads; try each until one yields
-    # a subject column, so we don't merge a non-subject table's values.
-    urls_by_dataset: dict[str, list[str]] = {}
-    for short_title, source, url in datasets.itertuples(index=False, name=None):
+    # One dataset can have several candidate downloads from url/metadata; try
+    # each until one yields a subject column, so we avoid merging junk sheets.
+    urls_by_dataset: dict[str, list[tuple[str, str]]] = {}
+    for short_title, source, download_url, download_metadata in datasets.itertuples(index=False, name=None):
         if source == "collections" and short_title in covered_now:
             continue
-        if isinstance(url, str) and re.search(r"\.(csv|xlsx)$", url, re.I):
-            urls_by_dataset.setdefault(short_title, []).append(url)
+        candidates = _candidate_urls(download_url, download_metadata, _MANIFEST_EXT_RE)
+        if not candidates:
+            continue
+        bucket = urls_by_dataset.setdefault(short_title, [])
+        seen = {u for u, _ in bucket}
+        for url, field_name in candidates:
+            if url in seen:
+                continue
+            bucket.append((url, field_name))
+            seen.add(url)
 
     rows = []
     ok = fail = 0
     for short_title, urls in sorted(urls_by_dataset.items()):
-        # Try every CSV/XLSX the dataset ships and keep the strongest result —
-        # the one matching the most known patient IDs, then the most subjects.
+        # Try every candidate manifest and keep the strongest result.
+        # Prefer the result matching the most known patient IDs, then subjects.
         # (A dataset can ship blank-header feature sheets alongside the real
         # subject list; best-of avoids locking onto a junk sheet.)
         chosen = None
-        for url in urls:
+        chosen_field = None
+        for url, field_name in urls:
             res = extract_subject_ids(url, known)
             if res["error"] or not res["ids"]:
                 continue
             if chosen is None or (res["matched_known"], res["total"]) > (chosen["matched_known"], chosen["total"]):
                 chosen = res
+                chosen_field = field_name
         if chosen is None:
             fail += 1
             print(f"[manifest]  skip {short_title}: no subject column in {len(urls)} file(s)", flush=True)
@@ -429,8 +577,10 @@ def harvest_manifests(db: sqlite3.Connection, include_collections: bool = False)
         else:
             ids = list(chosen["ids"])
             note = ""
+        sheet = f", sheet='{chosen['sheet']}'" if chosen.get("sheet") else ""
         print(f"[manifest]  {short_title}: {chosen['total']} subjects "
-              f"(col='{chosen['column']}', {chosen['matched_known']} already indexed){note}", flush=True)
+              f"(col='{chosen['column']}'{sheet}, from={chosen_field}, {chosen['matched_known']} already indexed){note}",
+              flush=True)
         for pid in ids:
             rows.append((short_title, pid))
         # Map an annotation dataset's subjects back onto its gated parent trial,
@@ -594,7 +744,7 @@ def _ensure_stub(db: sqlite3.Connection, name: str, ddl: str) -> None:
 
 
 def build_unified(db: sqlite3.Connection) -> None:
-    print("[unified] building union over IDC + PathDB + NIfTI + controlled, keyed on (collection, patient)", flush=True)
+    print("[unified] building union over IDC + NBIA digest + PathDB + NIfTI + controlled", flush=True)
 
     # Stubs so a partial harvest still builds.
     _ensure_stub(db, "idc_patients", """
@@ -613,6 +763,12 @@ def build_unified(db: sqlite3.Connection) -> None:
         CREATE TABLE nifti_patients (
             short_title TEXT, patient_id TEXT, source_doi TEXT, modalities TEXT,
             body_parts TEXT, file_count INTEGER, collection_key TEXT, patient_id_norm TEXT
+        );""")
+    _ensure_stub(db, "nbia_digest_series", """
+        CREATE TABLE nbia_digest_series (
+            short_title TEXT, patient_id TEXT, series_instance_uid TEXT,
+            source_url TEXT, source_field TEXT,
+            collection_key TEXT, patient_id_norm TEXT, series_instance_uid_norm TEXT
         );""")
     _ensure_stub(db, "controlled_patients", """
         CREATE TABLE controlled_patients (
@@ -720,6 +876,16 @@ def build_unified(db: sqlite3.Connection) -> None:
         FROM nifti_patients n
         WHERE n.collection_key IS NOT NULL AND n.patient_id_norm IS NOT NULL;
 
+         -- NBIA digest: per-series patient links from NBIA export files.
+         INSERT INTO patient_source_rows
+         SELECT 'nbia_digest', n.collection_key, n.short_title,
+             n.patient_id, n.patient_id_norm,
+             NULL, NULL, NULL, NULL, NULL,
+             NULL, NULL, NULL, NULL,
+             NULL, NULL, NULL
+         FROM nbia_digest_series n
+         WHERE n.collection_key IS NOT NULL AND n.patient_id_norm IS NOT NULL;
+
         -- controlled-access (public metadata only)
         INSERT INTO patient_source_rows
         SELECT 'controlled', c.collection_key, c.short_title,
@@ -758,6 +924,7 @@ def build_unified(db: sqlite3.Connection) -> None:
                 r.patient_id_norm,
                 MAX(CASE WHEN r.source='pathdb'     THEN 1 ELSE 0 END) AS in_pathdb,
                 MAX(CASE WHEN r.source='nifti'      THEN 1 ELSE 0 END) AS in_nifti,
+                MAX(CASE WHEN r.source='nbia_digest' THEN 1 ELSE 0 END) AS in_nbia_digest,
                 MAX(CASE WHEN r.source='controlled' THEN 1 ELSE 0 END) AS in_controlled,
                 MAX(CASE WHEN r.source='manifest'   THEN 1 ELSE 0 END) AS in_manifest,
                 -- prefer the IDC-published PatientID for display, else any
@@ -790,7 +957,7 @@ def build_unified(db: sqlite3.Connection) -> None:
             l.cda_subject_id                               AS cda_subject_id,
             CASE WHEN s.short_title IS NOT NULL THEN 1 ELSE 0 END AS in_tcia,
             CASE WHEN iv.patient_id_norm IS NOT NULL THEN 1 ELSE 0 END AS in_idc,
-            a.in_pathdb, a.in_nifti, a.in_controlled, a.in_manifest,
+            a.in_pathdb, a.in_nifti, a.in_nbia_digest, a.in_controlled, a.in_manifest,
             CASE WHEN cda.subject_id IS NOT NULL THEN 1 ELSE 0 END AS in_cda,
             a.age_years,
             COALESCE(a.src_sex, cda.observation_sex)       AS sex,
@@ -837,6 +1004,7 @@ def build_unified(db: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_patients_idc        ON patients(in_idc);
         CREATE INDEX IF NOT EXISTS idx_patients_pathdb     ON patients(in_pathdb);
         CREATE INDEX IF NOT EXISTS idx_patients_nifti      ON patients(in_nifti);
+        CREATE INDEX IF NOT EXISTS idx_patients_nbia_digest ON patients(in_nbia_digest);
         CREATE INDEX IF NOT EXISTS idx_patients_controlled ON patients(in_controlled);
         CREATE INDEX IF NOT EXISTS idx_patients_manifest   ON patients(in_manifest);
         CREATE INDEX IF NOT EXISTS idx_patients_patient    ON patients(patient_id);
@@ -856,7 +1024,16 @@ def build_unified(db: sqlite3.Connection) -> None:
     print(f"[unified] patient-collection memberships (rows): {n:,}", flush=True)
     print(f"[unified] distinct patients (by PatientID):      {distinct:,}", flush=True)
     print(f"[unified] verified IDC rows from non-IDC source: {verified_non_source:,}", flush=True)
-    for src in ("in_idc", "in_pathdb", "in_nifti", "in_controlled", "in_manifest", "in_cda", "in_tcia"):
+    for src in (
+        "in_idc",
+        "in_pathdb",
+        "in_nifti",
+        "in_nbia_digest",
+        "in_controlled",
+        "in_manifest",
+        "in_cda",
+        "in_tcia",
+    ):
         c = db.execute(f"SELECT COUNT(*) FROM patients WHERE {src}=1").fetchone()[0]
         print(f"[unified]   {src}: {c:,}", flush=True)
 
@@ -928,11 +1105,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--all", action="store_true")
     ap.add_argument("--snapshot", action="store_true")
     ap.add_argument("--idc", action="store_true")
+    ap.add_argument("--nbia-digests", action="store_true",
+                    help="Harvest PatientID/SeriesInstanceUID rows from NBIA digest files")
     ap.add_argument("--pathdb", action="store_true")
     ap.add_argument("--nifti", action="store_true")
     ap.add_argument("--controlled", action="store_true")
     ap.add_argument("--manifests", action="store_true",
-                    help="Mine subject IDs from analysis-result public CSV/XLSX manifests")
+                    help="Mine subject IDs from analysis-result public CSV/XLS(X) manifests")
     ap.add_argument("--manifest-collections", action="store_true",
                     help="Also try patientless primary collections when mining manifests")
     ap.add_argument("--cda", action="store_true")
@@ -950,6 +1129,7 @@ def main(argv: list[str] | None = None) -> int:
 
     do_snap = args.all or args.snapshot
     do_idc = args.all or args.idc
+    do_nbia_digests = args.all or args.nbia_digests
     do_pathdb = args.all or args.pathdb
     do_nifti = args.all or args.nifti
     do_controlled = args.all or args.controlled
@@ -957,8 +1137,11 @@ def main(argv: list[str] | None = None) -> int:
     do_cda = args.all or args.cda
     do_uni = args.all or args.unified
 
-    if not any([do_snap, do_idc, do_pathdb, do_nifti, do_controlled, do_manifests, do_cda, do_uni]):
-        ap.error("nothing to do (use --all or --snapshot/--idc/--pathdb/--nifti/--controlled/--manifests/--cda/--unified)")
+    if not any([do_snap, do_idc, do_nbia_digests, do_pathdb, do_nifti, do_controlled, do_manifests, do_cda, do_uni]):
+        ap.error(
+            "nothing to do (use --all or --snapshot/--idc/--nbia-digests/--pathdb/"
+            "--nifti/--controlled/--manifests/--cda/--unified)"
+        )
 
     db = _connect(PROTO_DB)
     try:
@@ -966,6 +1149,8 @@ def main(argv: list[str] | None = None) -> int:
             harvest_snapshot(db)
         if do_idc:
             harvest_idc(db)
+        if do_nbia_digests:
+            harvest_nbia_digests(db)
         if do_pathdb:
             harvest_pathdb(db)
         if do_nifti:
