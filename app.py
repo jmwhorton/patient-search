@@ -10,8 +10,11 @@ Run:
 """
 from __future__ import annotations
 
+import csv
+import io
 import sqlite3
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 from flask import Flask, g, jsonify, render_template, request
@@ -519,6 +522,276 @@ def api_patient_datasets():
 
     datasets.sort(key=lambda d: (not d["is_current"], d["collection"] or ""))
     return jsonify({"patient_id": pid, "datasets": datasets, "active_query": active_query})
+
+
+# ---------- manifest generation ----------
+
+def _bulk_selection_pairs(db: sqlite3.Connection, payload: dict) -> tuple[list[tuple[str, str]] | None, int]:
+    """Resolve a {query, include_non_tcia, scope, age_sources, overrides} bulk
+    payload to every matching (patient_id, collection) pair — i.e. "select all
+    N matches" rather than an explicit per-patient selection. `scope`:
+      - "matching" (default): only the (patient, collection) memberships that
+        satisfy the query themselves — same rows the results table shows.
+      - "all": every collection each matched patient belongs to, not just the
+        ones that matched — expanded via the bundle's curated
+        `participant_group_id` membership (same grouping `/api/patient_datasets`
+        uses), not a bare-identifier heuristic: two different collections'
+        same-looking raw IDs are only one person when the release has
+        reviewed evidence for it.
+    `overrides` is a list of {patient_id, collection, include} exceptions the UI
+    lets the user carve out of the bulk set (uncheck a row to drop it; check a
+    non-matching row back in) without enumerating the whole (potentially
+    100k-pair) selection — only the exceptions travel over the wire.
+    Returns (pairs, matched_patient_count), or (None, 0) if nothing matched.
+    """
+    query = payload.get("query") or {"op": "and", "rules": []}
+    include_clinical_only = bool(payload.get("include_non_tcia", False))
+    scope = payload.get("scope", "matching")
+    raw_age_sources = payload.get("age_sources")
+    age_source_order = (
+        None
+        if raw_age_sources is None
+        else [
+            item.get("key") for item in raw_age_sources
+            if item.get("included") and item.get("key") in AGE_SOURCE_KEYS
+        ]
+    )
+    age_years_expr, age_source_expr = _age_sql_exprs(
+        age_source_order if age_source_order is not None else DEFAULT_AGE_SOURCE_ORDER
+    )
+    column_overrides = {"age_years": age_years_expr, "age_source": age_source_expr}
+
+    params: list = []
+    try:
+        where = _rule_to_sql(query, params, column_overrides) if query and query.get("rules") else "1=1"
+    except QueryError:
+        return None, 0
+    if not include_clinical_only:
+        where = f"(has_imaging = 1) AND ({where})"
+
+    matched = db.execute(
+        f"SELECT DISTINCT patient_id, collection, participant_group_id FROM patient_search WHERE {where}",
+        params,
+    ).fetchall()
+    if not matched:
+        return None, 0
+
+    matched_by_pid: dict[str, set[str]] = {}
+    for r in matched:
+        matched_by_pid.setdefault(r["patient_id"], set()).add(r["collection"])
+
+    if scope != "all":
+        pairs = [(pid, coll) for pid, colls in matched_by_pid.items() for coll in colls]
+    else:
+        group_ids = {r["participant_group_id"] for r in matched if r["participant_group_id"]}
+        pairs_set = {(r["patient_id"], r["collection"]) for r in matched if not r["participant_group_id"]}
+        if group_ids:
+            placeholders = ",".join(["?"] * len(group_ids))
+            pairs_set |= {
+                (r["patient_id"], r["collection"])
+                for r in db.execute(
+                    f"SELECT DISTINCT patient_id, collection FROM patient_search "
+                    f"WHERE participant_group_id IN ({placeholders})",
+                    list(group_ids),
+                ).fetchall()
+            }
+        pairs = list(pairs_set)
+
+    overrides = payload.get("overrides") or []
+    exclude = {
+        (o.get("patient_id"), o.get("collection"))
+        for o in overrides if isinstance(o, dict) and not o.get("include", True)
+        and o.get("patient_id") and o.get("collection")
+    }
+    include_extra = [
+        (o["patient_id"], o["collection"])
+        for o in overrides if isinstance(o, dict) and o.get("include", True)
+        and o.get("patient_id") and o.get("collection")
+    ]
+    if exclude:
+        pairs = [p for p in pairs if p not in exclude]
+    if include_extra:
+        pairs.extend(include_extra)
+
+    return pairs, len({p[0] for p in pairs})
+
+
+def _build_manifest(db: sqlite3.Connection, pairs: list[tuple[str, str]], detail: bool) -> dict:
+    """Resolve a list of (patient_id, collection) pairs to a CSV manifest.
+    Each pair resolves, in order:
+      1. Real DICOM SeriesInstanceUIDs from `series_by_collection` (public IDC
+         plus controlled-access) — one row per series under the
+         SeriesInstanceUID column.
+      2. Failing that, real per-asset download URLs from
+         `image_url_by_collection` (public non-DICOM: pathology, NIfTI, etc.)
+         — one row per asset under the imageUrl column.
+      3. Failing that, the dataset's own TCIA page (`datasets.link`) as a
+         last resort under the imageUrl column.
+    Resolution runs as set-based joins against a temp table rather than one
+    query per pair, so this scales to a bulk "select all N matches" selection
+    (which can be well over 100k pairs) as well as a small manual multi-select.
+    `detail=True` (the manual-selection path) also returns a per-pair
+    breakdown; bulk selections only get aggregate counts — a 100k-row
+    per-pair array would be both slow to build and useless to a human.
+    """
+    norm_pairs = []
+    seen_pairs = set()
+    for pid, coll in pairs:
+        if not pid or not coll:
+            continue
+        key = (str(pid).strip().upper(), coll)
+        if key in seen_pairs:
+            continue
+        seen_pairs.add(key)
+        norm_pairs.append((key[0], key[1], pid))
+
+    if not norm_pairs:
+        return {"error": "no patients selected"}
+
+    db.execute("CREATE TEMP TABLE IF NOT EXISTS _sel_pairs "
+               "(patient_id_norm TEXT, collection TEXT, patient_id TEXT)")
+    db.execute("DELETE FROM _sel_pairs")
+    db.executemany("INSERT INTO _sel_pairs VALUES (?,?,?)", norm_pairs)
+    db.execute("CREATE INDEX IF NOT EXISTS idx_sel_pairs ON _sel_pairs(patient_id_norm, collection)")
+
+    series_lines: list[str] = []
+    seen_series: set[str] = set()
+    series_count_by_pair: dict[tuple[str, str], int] = {}
+    for r in db.execute("""
+        SELECT sc.series_instance_uid, sp.patient_id_norm, sp.collection
+        FROM series_by_collection sc
+        JOIN _sel_pairs sp ON sp.patient_id_norm = sc.patient_id_norm AND sp.collection = sc.collection
+    """):
+        key = (r["patient_id_norm"], r["collection"])
+        u = r["series_instance_uid"]
+        if u:
+            series_count_by_pair[key] = series_count_by_pair.get(key, 0) + 1
+            if u not in seen_series:
+                seen_series.add(u)
+                series_lines.append(u)
+    covered_pairs = set(series_count_by_pair)
+
+    fallback_lines: list[str] = []
+    seen_links: set[str] = set()
+    image_count_by_pair: dict[tuple[str, str], int] = {}
+    for r in db.execute("""
+        SELECT iu.image_url, sp.patient_id_norm, sp.collection
+        FROM image_url_by_collection iu
+        JOIN _sel_pairs sp ON sp.patient_id_norm = iu.patient_id_norm AND sp.collection = iu.collection
+    """):
+        key = (r["patient_id_norm"], r["collection"])
+        if key in covered_pairs:
+            continue
+        u = r["image_url"]
+        if u:
+            image_count_by_pair[key] = image_count_by_pair.get(key, 0) + 1
+            if u not in seen_links:
+                seen_links.add(u)
+                fallback_lines.append(u)
+    image_covered_pairs = set(image_count_by_pair)
+
+    remaining = [(pn, coll, pid) for pn, coll, pid in norm_pairs
+                 if (pn, coll) not in covered_pairs and (pn, coll) not in image_covered_pairs]
+    remaining_collections = sorted({coll for _, coll, _ in remaining})
+    dataset_link_by_collection: dict[str, str | None] = {}
+    for coll in remaining_collections:
+        row = db.execute("SELECT link FROM datasets WHERE short_title = ? LIMIT 1", (coll,)).fetchone()
+        link = row["link"] if row else None
+        dataset_link_by_collection[coll] = link
+        if link and link not in seen_links:
+            seen_links.add(link)
+            fallback_lines.append(link)
+
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+    filename = f"manifest-{stamp}.csv"
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["SeriesInstanceUID", "imageUrl"])
+    for u in series_lines:
+        writer.writerow([u, ""])
+    for link in fallback_lines:
+        writer.writerow(["", link])
+    manifest_text = buf.getvalue()
+
+    result = {
+        "manifest": manifest_text,
+        "filename": filename,
+        "series_count": len(seen_series),
+        "fallback_count": len(seen_links),
+    }
+
+    if detail:
+        covered, fallback, unresolved = [], [], []
+        for pn, coll, pid in norm_pairs:
+            key = (pn, coll)
+            if key in covered_pairs:
+                covered.append({"patient_id": pid, "collection": coll, "series": series_count_by_pair[key]})
+            elif key in image_covered_pairs:
+                fallback.append({"patient_id": pid, "collection": coll, "images": image_count_by_pair[key]})
+            elif dataset_link_by_collection.get(coll):
+                fallback.append({"patient_id": pid, "collection": coll})
+            else:
+                unresolved.append({"patient_id": pid, "collection": coll})
+        result.update(covered=covered, fallback=fallback, unresolved=unresolved)
+    else:
+        unresolved_collections = sorted(
+            c for c in remaining_collections if not dataset_link_by_collection.get(c)
+        )
+        unresolved_pairs = [p for p in remaining if not dataset_link_by_collection.get(p[1])]
+        result.update(
+            total_pairs=len(norm_pairs),
+            covered_pairs=len(covered_pairs),
+            image_fallback_pairs=len(image_covered_pairs),
+            dataset_fallback_pairs=len(remaining) - len(unresolved_pairs),
+            unresolved_pairs=len(unresolved_pairs),
+            unresolved_collections=unresolved_collections[:50],
+        )
+    return result
+
+
+@app.post("/api/manifest")
+def api_manifest():
+    """Build a CSV download manifest either from an explicit selection
+    ({selection: [{patient_id, collection}, ...]}) or a bulk "select all N
+    matches" request ({query, include_non_tcia, scope, age_sources, overrides})
+    — see `_build_manifest` and `_bulk_selection_pairs` for how each pair
+    resolves to real data.
+    """
+    payload = request.get_json(silent=True) or {}
+    db = get_db()
+    have_tables = {
+        r[0] for r in db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' "
+            "AND name IN ('series_by_collection', 'image_url_by_collection')"
+        )
+    }
+    if have_tables != {"series_by_collection", "image_url_by_collection"}:
+        return jsonify({
+            "error": "This harvest predates manifest generation. Rebuild it with "
+                     "`python3 harvest.py` from the patient-search directory."
+        }), 503
+
+    if "selection" in payload:
+        selection = payload.get("selection")
+        if not isinstance(selection, list) or not selection:
+            return jsonify({"error": "no patients selected"}), 400
+        pairs = [
+            (item.get("patient_id"), item.get("collection"))
+            for item in selection
+            if isinstance(item, dict) and item.get("patient_id") and item.get("collection")
+        ]
+        result = _build_manifest(db, pairs, detail=True)
+    else:
+        pairs, matched_patients = _bulk_selection_pairs(db, payload)
+        if pairs is None:
+            return jsonify({"error": "no patients match this search"}), 400
+        result = _build_manifest(db, pairs, detail=False)
+        if "error" not in result:
+            result["matched_patients"] = matched_patients
+
+    if "error" in result:
+        return jsonify(result), 400
+    return jsonify(result)
 
 
 if __name__ == "__main__":

@@ -34,6 +34,11 @@ let lastIncludeNonTcia = false;
 let lastAgeSources = [];
 let lastActiveQuery = false;
 
+// "Select all N matches" bulk mode — see the selection-state section below.
+let selectAllActive = false;
+let selectAllScope = "matching"; // "matching" | "all" — chosen once via a momentary popover
+const bulkOverrides = new Map(); // "patient_id␟collection" -> include (only the exceptions)
+
 // Advanced options: age-source priority list, top = highest priority.
 // Each entry: {key, label, included}. Sent with every search/detail request.
 let ageSourceOrder = [];
@@ -51,6 +56,7 @@ async function init() {
 
   document.getElementById("clear-all").onclick = () => {
     rootGroup = { op: "and", rules: [] };
+    resetBulkSelection();
     render();
   };
   document.getElementById("nl-send").onclick = handleNlSend;
@@ -59,13 +65,14 @@ async function init() {
     if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) handleNlSend();
   });
 
-  document.getElementById("run").onclick = () => { currentPage = 0; runSearch(); };
-  document.getElementById("include-non-tcia").onchange = () => { currentPage = 0; runSearch(); };
+  document.getElementById("run").onclick = () => { resetBulkSelection(); currentPage = 0; runSearch(); };
+  document.getElementById("include-non-tcia").onchange = () => { resetBulkSelection(); currentPage = 0; runSearch(); };
   document.getElementById("page-size").onchange = (e) => { pageSize = +e.target.value; currentPage = 0; runSearch(); };
   document.getElementById("prev").onclick = () => { if (currentPage > 0) { currentPage--; runSearch(); } };
   document.getElementById("next").onclick = () => {
     if ((currentPage + 1) * pageSize < lastTotal) { currentPage++; runSearch(); }
   };
+  document.getElementById("generate-manifest").onclick = handleGenerateManifest;
 
   render();
   runSearch();
@@ -548,6 +555,13 @@ function renderResults(res) {
   const tr = document.createElement("tr");
   const thSelect = document.createElement("th");
   thSelect.className = "select-col";
+  const selectAllCb = document.createElement("input");
+  selectAllCb.type = "checkbox";
+  selectAllCb.id = "select-all-matches";
+  selectAllCb.title = "Select all matches (every page), not just this one";
+  selectAllCb.checked = selectAllActive;
+  selectAllCb.onchange = () => onSelectAllHeaderChange(selectAllCb);
+  thSelect.appendChild(selectAllCb);
   tr.appendChild(thSelect);
   const thExpand = document.createElement("th");
   thExpand.className = "expand-col";
@@ -569,8 +583,15 @@ function renderResults(res) {
     pcb.type = "checkbox";
     pcb.className = "patient-check";
     pcb.dataset.key = rowKey(row);
-    pcb.title = "Select this patient (and all its collections)";
-    pcb.onchange = () => onPatientToggle(row, pcb);
+    pcb.dataset.pid = row.patient_id ?? "";
+    pcb.dataset.collection = row.collection ?? "";
+    pcb.title = selectAllActive
+      ? "Included in the bulk selection — uncheck to leave this one out"
+      : "Select this patient (and all its collections)";
+    pcb.onchange = () => {
+      if (selectAllActive) bulkToggle(row.patient_id, row.collection, true, pcb.checked);
+      else onPatientToggle(row, pcb);
+    };
     tdSel.appendChild(pcb);
     r.appendChild(tdSel);
 
@@ -668,8 +689,104 @@ function onCollectionToggle(key, coll, checkbox) {
   refreshSelection();
 }
 
+// ---------- "select all N matches" bulk mode ----------
+// Everything matching the search is included by default (scope "matching": just
+// the rows that satisfy the query, same as the table; scope "all": every
+// collection each matched patient belongs to — resolved server-side via the
+// bundle's curated participant_group_id). Any row/collection checkbox can still
+// be toggled to carve out an exception — `bulkOverrides` remembers only the
+// exceptions, not the whole (potentially 100k-row) selection. Pairs are keyed by
+// the raw (patient_id, collection) shown in that row, not by participant_key —
+// unlike the explicit-selection `selected` map, this travels straight to
+// /api/manifest's bulk resolution, which works in those terms.
+
+function resetBulkSelection() {
+  selectAllActive = false;
+  bulkOverrides.clear();
+}
+
+function bulkKey(pid, coll) { return `${pid}␟${coll}`; }
+
+// Default inclusion for a given row absent any override. Main-table rows always
+// satisfy the active query by construction; only expand-panel rows carry a real
+// matches_search flag, which only matters when scope is "matching".
+function bulkDefaultIncluded(matchesSearch) {
+  return selectAllScope === "all" ? true : matchesSearch !== false;
+}
+
+function bulkIsIncluded(pid, coll, matchesSearch) {
+  const k = bulkKey(pid, coll);
+  return bulkOverrides.has(k) ? bulkOverrides.get(k) : bulkDefaultIncluded(matchesSearch);
+}
+
+function bulkToggle(pid, coll, matchesSearch, checked) {
+  const k = bulkKey(pid, coll);
+  if (checked === bulkDefaultIncluded(matchesSearch)) bulkOverrides.delete(k);
+  else bulkOverrides.set(k, checked);
+  refreshSelection();
+}
+
+// The header checkbox asks which collections to include exactly once, at the
+// moment it's turned on, via a small popover — not a permanently-visible control.
+function onSelectAllHeaderChange(checkbox) {
+  if (!checkbox.checked) {
+    resetBulkSelection();
+    refreshSelection();
+    return;
+  }
+  showSelectAllScopePopover(checkbox,
+    (scope) => { selectAllScope = scope; selectAllActive = true; bulkOverrides.clear(); refreshSelection(); },
+    () => { checkbox.checked = false; },
+  );
+}
+
+function showSelectAllScopePopover(anchorEl, onChoose, onCancel) {
+  document.getElementById("select-all-popover")?.remove();
+
+  const pop = document.createElement("div");
+  pop.id = "select-all-popover";
+  pop.className = "select-all-popover";
+
+  const label = document.createElement("div");
+  label.className = "select-all-popover-label";
+  label.textContent = "Include which collections?";
+  pop.appendChild(label);
+
+  let resolved = false;
+  const choose = (value) => { resolved = true; cleanup(); onChoose(value); };
+  const mkBtn = (text, value) => {
+    const b = document.createElement("button");
+    b.className = "btn";
+    b.textContent = text;
+    b.onclick = (e) => { e.stopPropagation(); choose(value); };
+    return b;
+  };
+  pop.appendChild(mkBtn("Matching collections only", "matching"));
+  pop.appendChild(mkBtn("All collections per patient", "all"));
+
+  function onDocMouseDown(e) {
+    if (!pop.contains(e.target) && e.target !== anchorEl) { cleanup(); if (!resolved) onCancel(); }
+  }
+  function cleanup() {
+    document.removeEventListener("mousedown", onDocMouseDown, true);
+    pop.remove();
+  }
+  // Deferred so the click that opened the popover doesn't also close it.
+  setTimeout(() => document.addEventListener("mousedown", onDocMouseDown, true), 0);
+
+  anchorEl.parentElement.appendChild(pop);
+}
+
 function refreshSelection() {
+  const selectAllCb = document.getElementById("select-all-matches");
+  if (selectAllCb) selectAllCb.checked = selectAllActive;
+
   document.querySelectorAll(".patient-check").forEach(cb => {
+    if (selectAllActive) {
+      cb.checked = bulkIsIncluded(cb.dataset.pid, cb.dataset.collection, true);
+      cb.indeterminate = false;
+      return;
+    }
     const set = selected.get(cb.dataset.key);
     const total = patientDatasetsCache[cb.dataset.key]?.length;
     if (!set || set.size === 0) {
@@ -681,12 +798,28 @@ function refreshSelection() {
     }
   });
   document.querySelectorAll(".collection-check").forEach(cb => {
+    if (selectAllActive) {
+      cb.checked = bulkIsIncluded(cb.dataset.pid, cb.dataset.coll, cb.dataset.matches === "true");
+      return;
+    }
     cb.checked = !!selected.get(cb.dataset.key)?.has(cb.dataset.coll);
   });
+
+  const el = document.getElementById("selection-info");
+  if (!el) return;
+  if (selectAllActive) {
+    let excluded = 0, added = 0;
+    bulkOverrides.forEach(v => { if (v) added++; else excluded++; });
+    const scopeLabel = selectAllScope === "all" ? "all collections" : "matching collections";
+    let txt = `All ${lastTotal.toLocaleString()} matches selected (${scopeLabel})`;
+    if (excluded) txt += `, ${excluded} excluded`;
+    if (added) txt += `, ${added} added`;
+    el.textContent = txt + " · ";
+    return;
+  }
   let patients = 0, colls = 0;
   selected.forEach(set => { if (set.size) { patients++; colls += set.size; } });
-  const el = document.getElementById("selection-info");
-  if (el) el.textContent = patients
+  el.textContent = patients
     ? `${patients} patient${patients > 1 ? "s" : ""}, ${colls} collection${colls > 1 ? "s" : ""} selected · `
     : "";
 }
@@ -775,8 +908,15 @@ function renderPatientDatasets(row, datasets) {
     ccb.className = "collection-check";
     ccb.dataset.key = rowKey(row);
     ccb.dataset.coll = d.collection;
-    ccb.title = "Select this collection for this patient";
-    ccb.onchange = () => onCollectionToggle(rowKey(row), d.collection, ccb);
+    ccb.dataset.pid = d.patient_id;
+    ccb.dataset.matches = String(!!d.matches_search);
+    ccb.title = selectAllActive
+      ? "Included in the bulk selection — uncheck to leave this one out"
+      : "Select this collection for this patient";
+    ccb.onchange = () => {
+      if (selectAllActive) bulkToggle(d.patient_id, d.collection, !!d.matches_search, ccb.checked);
+      else onCollectionToggle(rowKey(row), d.collection, ccb);
+    };
     name.appendChild(ccb);
     name.appendChild(document.createTextNode(" " + d.collection));
     if (d.is_current) {
@@ -818,6 +958,86 @@ function makeLink(href, text) {
   a.rel = "noopener";
   a.textContent = text;
   return a;
+}
+
+// ---------- manifest generation ----------
+// Builds a download manifest for the current selection: each (patient_id,
+// collection) pair resolves server-side to real DICOM SeriesInstanceUIDs where
+// available, falling back to a direct asset URL, falling back to the
+// collection's TCIA page — see app.py's _build_manifest.
+
+async function handleGenerateManifest() {
+  const status = document.getElementById("manifest-status");
+  let body;
+
+  if (selectAllActive) {
+    const overrides = [];
+    bulkOverrides.forEach((include, key) => {
+      const i = key.indexOf("␟");
+      overrides.push({ patient_id: key.slice(0, i), collection: key.slice(i + 1), include });
+    });
+    body = {
+      query: lastQuery, include_non_tcia: lastIncludeNonTcia, age_sources: lastAgeSources,
+      scope: selectAllScope, overrides,
+    };
+  } else {
+    const selection = [];
+    selected.forEach((collections, key) => {
+      const ds = patientDatasetsCache[key] || [];
+      for (const d of ds) {
+        if (collections.has(d.collection)) selection.push({ patient_id: d.patient_id, collection: d.collection });
+      }
+    });
+    if (!selection.length) {
+      status.textContent = "Select at least one patient first.";
+      return;
+    }
+    body = { selection };
+  }
+
+  status.textContent = "Generating manifest…";
+  try {
+    const res = await fetch("/api/manifest", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }).then(r => r.json());
+    if (res.error) { status.textContent = `error: ${res.error}`; return; }
+
+    const blob = new Blob([res.manifest], { type: "text/csv" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = res.filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+
+    const parts = [`${res.series_count} series downloaded to ${res.filename}`];
+    if (typeof res.matched_patients === "number") {
+      // Bulk "select all" response: aggregate counts only, no per-pair arrays.
+      parts.unshift(`${res.matched_patients.toLocaleString()} patients, ${res.total_pairs.toLocaleString()} collection-selections`);
+      if (res.image_fallback_pairs) parts.push(`${res.image_fallback_pairs.toLocaleString()} used direct asset URLs`);
+      if (res.dataset_fallback_pairs) parts.push(`${res.dataset_fallback_pairs.toLocaleString()} used a dataset-level download link`);
+      if (res.unresolved_pairs) {
+        const colls = res.unresolved_collections.length
+          ? ` (${res.unresolved_collections.slice(0, 5).join(", ")}${res.unresolved_collections.length > 5 ? ", …" : ""})`
+          : "";
+        parts.push(`${res.unresolved_pairs.toLocaleString()} selections skipped${colls}`);
+      }
+    } else {
+      if (res.fallback_count) {
+        parts.push(`${res.fallback_count} link(s) included in place of series for ${res.fallback.length} non-DICOM selection(s)`);
+      }
+      if (res.unresolved.length) {
+        parts.push(`${res.unresolved.length} selection(s) skipped (no series or link found)`);
+      }
+    }
+    status.textContent = parts.join(" · ");
+  } catch (e) {
+    status.textContent = `error: ${e.message}`;
+  }
 }
 
 init();

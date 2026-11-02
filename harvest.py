@@ -9,6 +9,12 @@ was the slow part, not the filter itself. This script does that join once
 into a small on-disk SQLite file with indices on every filterable column;
 app.py then just opens that file directly.
 
+It also builds the per-series/per-asset lookup tables manifest generation
+needs (`series_by_collection`, `image_url_by_collection`): real DICOM
+SeriesInstanceUIDs from IDC (via the idc-index package's local series index
+— not in any installed bundle file) and controlled-access collections, plus
+direct asset URLs for public non-DICOM data (pathology, NIfTI, etc).
+
 Install/refresh the source bundle first (from the tcia-query-skill repo root):
     python3 scripts/tcia_v2_bundle.py install --profile research_detail
 
@@ -29,8 +35,10 @@ if str(APP_DIR) not in sys.path:
 
 from config import (
     CLINICAL_DB,
+    CONTROLLED_DB,
     PARTICIPANT_INVENTORY_DB,
     PATIENT_SEARCH_DB,
+    PUBLIC_NON_DICOM_DB,
     SNAPSHOT_DB,
     clean_program_name,
 )
@@ -109,7 +117,13 @@ INDEX_STATEMENTS = [
 
 
 def _require_source_dbs() -> None:
-    missing = [p for p in (PARTICIPANT_INVENTORY_DB, CLINICAL_DB, SNAPSHOT_DB) if not p.exists()]
+    missing = [
+        p for p in (
+            PARTICIPANT_INVENTORY_DB, CLINICAL_DB, SNAPSHOT_DB,
+            CONTROLLED_DB, PUBLIC_NON_DICOM_DB,
+        )
+        if not p.exists()
+    ]
     if missing:
         names = "\n".join(f"  - {p}" for p in missing)
         raise SystemExit(
@@ -118,6 +132,110 @@ def _require_source_dbs() -> None:
             "From the tcia-query-skill repo root, run:\n"
             "  python3 scripts/tcia_v2_bundle.py install --profile research_detail"
         )
+
+
+def _dataset_doi_map(db: sqlite3.Connection) -> dict[str, str]:
+    """doi (lowercased) -> short_title, preferring a primary collection over
+    an analysis-result/derived dataset when the same DOI is reused — mirrors
+    how IDC's `source_DOI` can map to either, and a collection is the more
+    useful manifest grouping."""
+    best: dict[str, tuple[int, str]] = {}
+    for doi, short_title, source in db.execute(
+        "SELECT doi, short_title, source FROM datasets WHERE COALESCE(doi, '') != ''"
+    ):
+        doi_norm = doi.strip().lower()
+        rank = 0 if source == "collections" else 1
+        current = best.get(doi_norm)
+        if current is None or rank < current[0]:
+            best[doi_norm] = (rank, short_title)
+    return {doi_norm: short_title for doi_norm, (_, short_title) in best.items()}
+
+
+def _harvest_series_by_collection(db: sqlite3.Connection) -> None:
+    """Real DICOM SeriesInstanceUIDs, keyed the same way `patient_search` is:
+    (collection = short_title, patient_id_norm = UPPER(TRIM(patient_id))).
+
+    Public (IDC) series aren't in any installed bundle file — only in the
+    idc-index package's own local series index — so this is the one step
+    that depends on it rather than the bundle. Controlled-access series come
+    straight from the bundle's own pre-linked tables, which is simpler than
+    the old pipeline needed (it had to scrape NBIA metadata digests for this).
+    """
+    import pandas as pd
+    from idc_index import IDCClient
+
+    db.execute(
+        """
+        CREATE TABLE series_by_collection (
+            collection TEXT NOT NULL,
+            patient_id_norm TEXT NOT NULL,
+            series_instance_uid TEXT NOT NULL
+        )
+        """
+    )
+
+    print("[harvest] loading idc-index (public DICOM series)", flush=True)
+    doi_map = _dataset_doi_map(db)
+    idx = IDCClient.client().index[
+        ["collection_id", "PatientID", "SeriesInstanceUID", "source_DOI"]
+    ].copy()
+    doi_norm = idx["source_DOI"].fillna("").str.lower().str.strip()
+    # Fall back to IDC's own collection_id when its DOI doesn't match a known
+    # WordPress short_title (rare) — same fallback the old pipeline used.
+    idx["short_title"] = doi_norm.map(doi_map).fillna(idx["collection_id"])
+    idx["patient_id_norm"] = idx["PatientID"].fillna("").str.strip().str.upper()
+    idc_rows = idx[
+        (idx["patient_id_norm"] != "")
+        & idx["SeriesInstanceUID"].notna()
+        & (idx["SeriesInstanceUID"] != "")
+    ][["short_title", "patient_id_norm", "SeriesInstanceUID"]].drop_duplicates()
+    db.executemany(
+        "INSERT INTO series_by_collection VALUES (?, ?, ?)",
+        idc_rows.itertuples(index=False, name=None),
+    )
+    print(f"[harvest]   {len(idc_rows):,} public IDC series rows", flush=True)
+
+    print("[harvest] linking controlled-access series", flush=True)
+    before = db.execute("SELECT COUNT(*) FROM series_by_collection").fetchone()[0]
+    db.execute(
+        """
+        INSERT INTO series_by_collection
+        SELECT cf.short_title, UPPER(TRIM(cf.participant_id)), l.SeriesInstanceUID
+        FROM controlled.idc_series_links l
+        JOIN controlled.controlled_files cf ON cf.controlled_file_id = l.controlled_file_id
+        WHERE COALESCE(cf.participant_id, '') != ''
+          AND COALESCE(l.SeriesInstanceUID, '') != ''
+        """
+    )
+    after = db.execute("SELECT COUNT(*) FROM series_by_collection").fetchone()[0]
+    print(f"[harvest]   {after - before:,} controlled-access series rows", flush=True)
+
+    db.execute(
+        "CREATE INDEX idx_series_by_collection ON series_by_collection(collection, patient_id_norm)"
+    )
+
+
+def _harvest_image_url_by_collection(db: sqlite3.Connection) -> None:
+    """Direct asset URLs for public non-DICOM data (pathology, NIfTI,
+    segmentations, etc.) — the manifest's fallback tier for a selected
+    patient with no DICOM series at all."""
+    print("[harvest] linking public non-DICOM asset URLs", flush=True)
+    db.execute(
+        """
+        CREATE TABLE image_url_by_collection AS
+        SELECT a.short_title AS collection,
+               UPPER(TRIM(a.subject_id)) AS patient_id_norm,
+               l.access_url AS image_url
+        FROM public_non_dicom.public_non_dicom_assets a
+        JOIN public_non_dicom.public_non_dicom_locations l ON l.asset_id = a.asset_id
+        WHERE COALESCE(a.subject_id, '') != '' AND COALESCE(l.access_url, '') != ''
+        """
+    )
+    (n,) = db.execute("SELECT COUNT(*) FROM image_url_by_collection").fetchone()
+    print(f"[harvest]   {n:,} rows", flush=True)
+    db.execute(
+        "CREATE INDEX idx_image_url_by_collection ON image_url_by_collection(collection, patient_id_norm)"
+    )
 
 
 def build(output_path: Path) -> None:
@@ -132,6 +250,8 @@ def build(output_path: Path) -> None:
         db.execute("ATTACH DATABASE ? AS inventory", (f"file:{PARTICIPANT_INVENTORY_DB}?mode=ro",))
         db.execute("ATTACH DATABASE ? AS clinical", (f"file:{CLINICAL_DB}?mode=ro",))
         db.execute("ATTACH DATABASE ? AS snapshot", (f"file:{SNAPSHOT_DB}?mode=ro",))
+        db.execute("ATTACH DATABASE ? AS controlled", (f"file:{CONTROLLED_DB}?mode=ro",))
+        db.execute("ATTACH DATABASE ? AS public_non_dicom", (f"file:{PUBLIC_NON_DICOM_DB}?mode=ro",))
 
         print("[harvest] cleaning program names", flush=True)
         db.execute("CREATE TEMP TABLE program_lookup (short_title TEXT PRIMARY KEY, program TEXT)")
@@ -163,10 +283,15 @@ def build(output_path: Path) -> None:
         (n_datasets,) = db.execute("SELECT COUNT(*) FROM datasets").fetchone()
         print(f"[harvest]   {n_datasets:,} rows", flush=True)
 
+        db.execute("CREATE UNIQUE INDEX idx_datasets_short_title ON datasets(short_title)")
+        _harvest_series_by_collection(db)
+        _harvest_image_url_by_collection(db)
+        (n_series,) = db.execute("SELECT COUNT(*) FROM series_by_collection").fetchone()
+        (n_image_urls,) = db.execute("SELECT COUNT(*) FROM image_url_by_collection").fetchone()
+
         print("[harvest] indexing", flush=True)
         for stmt in INDEX_STATEMENTS:
             db.execute(stmt)
-        db.execute("CREATE UNIQUE INDEX idx_datasets_short_title ON datasets(short_title)")
 
         db.execute(
             "CREATE TABLE harvest_meta (key TEXT PRIMARY KEY, value TEXT)"
@@ -178,14 +303,18 @@ def build(output_path: Path) -> None:
                 ("participant_inventory_db", str(PARTICIPANT_INVENTORY_DB)),
                 ("clinical_db", str(CLINICAL_DB)),
                 ("snapshot_db", str(SNAPSHOT_DB)),
+                ("controlled_db", str(CONTROLLED_DB)),
+                ("public_non_dicom_db", str(PUBLIC_NON_DICOM_DB)),
                 ("patient_search_rows", str(n_rows)),
                 ("dataset_rows", str(n_datasets)),
+                ("series_by_collection_rows", str(n_series)),
+                ("image_url_by_collection_rows", str(n_image_urls)),
             ],
         )
 
         # Bare ANALYZE touches every attached schema, including the read-only
-        # inventory/clinical/snapshot bundle files — scope it to the (writable)
-        # output database.
+        # bundle files attached above — scope it to the (writable) output
+        # database.
         db.execute("ANALYZE main")
         db.commit()
     finally:

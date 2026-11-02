@@ -159,16 +159,30 @@ td.checkmark { text-align: center; }
 .checkmark.yes { color: var(--green); font-weight: 700; }
 .checkmark.no { color: #ccc; }
 
-.result-count { color: var(--muted); font-size: 0.85rem; }
+.result-count { display: flex; align-items: center; gap: 0.6rem; color: var(--muted); font-size: 0.85rem; }
 .pager { justify-content: center; margin-top: 0.5rem; }
 #page-info { color: var(--muted); font-size: 0.85rem; padding: 0 0.5rem; }
 
 /* Selection */
-.select-col { width: 1.5rem; }
+.select-col { width: 1.5rem; position: relative; }
 td.select-cell { text-align: center; padding: 0.3rem 0.2rem; }
 .patient-check, .collection-check { cursor: pointer; margin: 0; }
+#select-all-matches { cursor: pointer; }
 .selection-info { color: var(--blue); font-weight: 600; }
 .ds-name { display: inline-flex; align-items: center; gap: 0.1rem; }
+
+.select-all-popover {
+  position: absolute; top: 100%; left: 0; margin-top: 4px; z-index: 20;
+  display: flex; flex-direction: column; gap: 0.35rem;
+  background: #fff; border: 1px solid var(--border); border-radius: 6px;
+  box-shadow: 0 4px 12px rgba(0,0,0,0.12); padding: 0.6rem; width: 220px;
+  white-space: normal; text-transform: none; font-weight: 400; cursor: default;
+}
+.select-all-popover-label { font-size: 0.78rem; color: var(--muted); }
+.select-all-popover .btn { text-align: left; font-size: 0.8rem; }
+
+/* Manifest generation */
+.manifest-status { text-align: right; margin-top: 0.25rem; }
 
 /* Expandable per-patient dataset detail */
 .expand-col { width: 1.5rem; }

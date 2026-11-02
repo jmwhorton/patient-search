@@ -18,6 +18,8 @@ V2_INSTALL_DIR = Path(
 SNAPSHOT_DB = V2_INSTALL_DIR / "tcia_snapshot.sqlite"
 PARTICIPANT_INVENTORY_DB = V2_INSTALL_DIR / "participant_inventory.sqlite"
 CLINICAL_DB = V2_INSTALL_DIR / "clinical_metadata.sqlite"
+CONTROLLED_DB = V2_INSTALL_DIR / "controlled_access_metadata.sqlite"
+PUBLIC_NON_DICOM_DB = V2_INSTALL_DIR / "public_non_dicom_metadata.sqlite"
 
 # Pre-joined, indexed harvest of the above three bundles — see harvest.py.
 # app.py queries this directly instead of attaching and re-joining the (multi-

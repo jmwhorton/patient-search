@@ -6,8 +6,15 @@ subjects.
 
 This app does not ship any data. It reads a small, pre-built SQLite database
 (`data/patient_search.sqlite`) that is harvested from the TCIA metadata v2
-release bundle maintained by the `tcia-query-skill` project. Both steps below
-are required before the app will start.
+release bundle maintained by the `tcia-query-skill` project, plus the
+`idc-index` package's own public-DICOM series index. Both steps below are
+required before the app will start.
+
+It also supports turning a search selection (explicit row picks, or "select
+all N matching") into a downloadable manifest CSV — real DICOM
+`SeriesInstanceUID`s where available, falling back to a direct asset URL,
+falling back to the dataset's TCIA page. See `harvest.py`'s module docstring
+and `app.py`'s `_build_manifest` for how that resolution works.
 
 ## Prerequisites
 
@@ -29,7 +36,9 @@ pip install -r requirements.txt
 #    tcia-query-skill repo root, or adjust the path to scripts/tcia_v2_bundle.py)
 python3 ../scripts/tcia_v2_bundle.py install --profile research_detail
 
-# 3. Harvest it into the small, indexed database app.py actually queries
+# 3. Harvest it into the small, indexed database app.py actually queries.
+#    First run downloads/caches idc-index's own public-DICOM series index
+#    (tens of seconds to a few minutes); later runs reuse that local cache.
 python3 harvest.py
 
 # 4. Run the app
