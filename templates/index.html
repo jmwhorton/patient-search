@@ -35,7 +35,7 @@
 
   <section class="builder-section">
     <div class="builder-header">
-      <h2>Custom Search Builder <span id="rule-count">(0)</span> <span id="live-count" class="live-count"></span></h2>
+      <h2>Custom Search Builder <span id="rule-count">(0)</span></h2>
       <button id="clear-all" class="btn ghost">Clear All</button>
     </div>
     <div id="builder"></div>
@@ -43,10 +43,23 @@
       <button id="run" class="btn primary">Search</button>
       <label class="toggle">
         <input type="checkbox" id="include-non-tcia" />
-        <span>Include non-TCIA IDC datasets <em id="non-tcia-count"></em></span>
+        <span>Include clinical-only patients (no published imaging) <em id="non-tcia-count"></em></span>
       </label>
       <span id="status" class="status"></span>
     </div>
+
+    <details id="advanced-options" class="advanced-options">
+      <summary>Advanced options</summary>
+      <div class="advanced-body">
+        <h3>Age source priority</h3>
+        <p class="nl-help">
+          Patients can have age recorded at several clinical events. Rank which to prefer
+          (top = highest priority), and uncheck any you don't want used — the patient still
+          appears in results, just without an age from that source.
+        </p>
+        <ul id="age-source-list" class="age-source-list"></ul>
+      </div>
+    </details>
   </section>
 
   <section class="results-section">
@@ -59,12 +72,11 @@
       </div>
       <div class="result-count">
         <span id="selection-info" class="selection-info"></span>
+        <span id="total">0</span> matches<span id="distinct-total"></span>
         <button id="generate-manifest" class="btn primary">Generate Manifest</button>
-        <span id="total">0</span> matches
       </div>
     </div>
     <div id="manifest-status" class="status manifest-status"></div>
-    <div id="query-summary" class="query-summary"></div>
     <div class="table-wrap">
       <table id="results"><thead></thead><tbody></tbody></table>
     </div>

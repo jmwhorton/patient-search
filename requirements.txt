@@ -1,4 +1,7 @@
 flask>=3.0
+
+# Harvest-time only (see harvest.py): public-DICOM series lookup for manifest
+# generation comes from the idc-index package's local series index, not from
+# any installed tcia-query-skill bundle file.
 pandas<=2.2.4
 idc-index
-cdapython

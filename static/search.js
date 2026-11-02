@@ -31,14 +31,17 @@ let lastTotal = 0;
 // Query that produced the current results — used to color/cascade dataset cards.
 let lastQuery = { op: "and", rules: [] };
 let lastIncludeNonTcia = false;
+let lastAgeSources = [];
 let lastActiveQuery = false;
 
-// "Select all N matches" mode — every page, not just the one on screen. Rows/
-// collections still individually toggle to opt specific ones out (or, for
-// scope "matching", back in) of the bulk set — see bulkIsIncluded/bulkToggle.
+// "Select all N matches" bulk mode — see the selection-state section below.
 let selectAllActive = false;
 let selectAllScope = "matching"; // "matching" | "all" — chosen once via a momentary popover
-const bulkOverrides = new Map(); // `${pid}␟${collection}` -> true(force include)/false(force exclude)
+const bulkOverrides = new Map(); // "patient_id␟collection" -> include (only the exceptions)
+
+// Advanced options: age-source priority list, top = highest priority.
+// Each entry: {key, label, included}. Sent with every search/detail request.
+let ageSourceOrder = [];
 
 // ---------- init ----------
 
@@ -47,13 +50,9 @@ async function init() {
   FIELDS = fieldsRes.fields;
   FIELDS.forEach(f => FIELD_MAP[f.key] = f);
 
-  const stats = await fetch("/api/stats").then(r => r.json());
-  const fmt = n => (n ?? "?").toLocaleString?.() ?? "?";
-  document.getElementById("stats").innerHTML =
-    `<strong>TCIA:</strong> ${fmt(stats.tcia_patients)} patients across ${fmt(stats.tcia_collections)} of ${fmt(stats.tcia_datasets)} published datasets ` +
-    `<span style="color:#9ca3af">· non-TCIA also indexed: ${fmt(stats.non_tcia_patients)} · IDC ${fmt(stats.in_idc)} · CDA ${fmt(stats.in_cda)}</span>`;
-  const nonTciaEl = document.getElementById("non-tcia-count");
-  if (nonTciaEl) nonTciaEl.textContent = `(${fmt(stats.non_tcia_patients)})`;
+  const ageSourcesRes = await fetch("/api/age_sources").then(r => r.json());
+  ageSourceOrder = ageSourcesRes.sources.map(s => ({ key: s.key, label: s.label, included: true }));
+  renderAgeSources();
 
   document.getElementById("clear-all").onclick = () => {
     rootGroup = { op: "and", rules: [] };
@@ -67,9 +66,7 @@ async function init() {
   });
 
   document.getElementById("run").onclick = () => { resetBulkSelection(); currentPage = 0; runSearch(); };
-  document.getElementById("include-non-tcia").onchange = () => {
-    resetBulkSelection(); currentPage = 0; scheduleLiveCount(); runSearch();
-  };
+  document.getElementById("include-non-tcia").onchange = () => { resetBulkSelection(); currentPage = 0; runSearch(); };
   document.getElementById("page-size").onchange = (e) => { pageSize = +e.target.value; currentPage = 0; runSearch(); };
   document.getElementById("prev").onclick = () => { if (currentPage > 0) { currentPage--; runSearch(); } };
   document.getElementById("next").onclick = () => {
@@ -77,9 +74,90 @@ async function init() {
   };
   document.getElementById("generate-manifest").onclick = handleGenerateManifest;
 
-  loadQueryFromUrl();
   render();
   runSearch();
+
+  // Stats aggregate over the whole bundle and can be slow; fetch them
+  // independently so a slow or failing /api/stats never blocks the builder
+  // or the first search from rendering.
+  fetch("/api/stats").then(r => r.json()).then(stats => {
+    const fmt = n => (n ?? "?").toLocaleString?.() ?? "?";
+    document.getElementById("stats").innerHTML =
+      `<strong>TCIA:</strong> ${fmt(stats.tcia_patients)} patients across ${fmt(stats.tcia_collections)} of ${fmt(stats.tcia_datasets)} published datasets ` +
+      `<span style="color:#9ca3af">· clinical-only also indexed: ${fmt(stats.clinical_only_patients)} · public DICOM ${fmt(stats.has_public_dicom)} · clinical ${fmt(stats.has_clinical)}</span>`;
+    const nonTciaEl = document.getElementById("non-tcia-count");
+    if (nonTciaEl) nonTciaEl.textContent = `(${fmt(stats.clinical_only_patients)})`;
+  }).catch(() => {
+    document.getElementById("stats").textContent = "stats unavailable";
+  });
+}
+
+// ---------- advanced options: age source priority ----------
+
+function ageSourcesPayload() {
+  return ageSourceOrder.map(({ key, included }) => ({ key, included }));
+}
+
+function renderAgeSources() {
+  const list = document.getElementById("age-source-list");
+  if (!list) return;
+  list.innerHTML = "";
+
+  const move = (i, delta) => {
+    const j = i + delta;
+    if (j < 0 || j >= ageSourceOrder.length) return;
+    [ageSourceOrder[i], ageSourceOrder[j]] = [ageSourceOrder[j], ageSourceOrder[i]];
+    renderAgeSources();
+    currentPage = 0;
+    runSearch();
+  };
+
+  ageSourceOrder.forEach((item, i) => {
+    const li = document.createElement("li");
+    li.className = "age-source-row" + (item.included ? "" : " excluded");
+
+    const rank = document.createElement("span");
+    rank.className = "age-source-rank";
+    rank.textContent = `${i + 1}.`;
+    li.appendChild(rank);
+
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.checked = item.included;
+    cb.title = "Include this source when computing age";
+    cb.onchange = () => {
+      item.included = cb.checked;
+      renderAgeSources();
+      currentPage = 0;
+      runSearch();
+    };
+    li.appendChild(cb);
+
+    const label = document.createElement("span");
+    label.className = "age-source-label";
+    label.textContent = item.label;
+    li.appendChild(label);
+
+    const up = document.createElement("button");
+    up.type = "button";
+    up.className = "btn ghost small";
+    up.textContent = "▲";
+    up.title = "Raise priority";
+    up.disabled = i === 0;
+    up.onclick = () => move(i, -1);
+    li.appendChild(up);
+
+    const down = document.createElement("button");
+    down.type = "button";
+    down.className = "btn ghost small";
+    down.textContent = "▼";
+    down.title = "Lower priority";
+    down.disabled = i === ageSourceOrder.length - 1;
+    down.onclick = () => move(i, 1);
+    li.appendChild(down);
+
+    list.appendChild(li);
+  });
 }
 
 // ---------- natural language search ----------
@@ -190,72 +268,6 @@ function render() {
   root.innerHTML = "";
   root.appendChild(renderGroup(rootGroup, null));
   document.getElementById("rule-count").textContent = `(${countRules(rootGroup)})`;
-  scheduleLiveCount();
-}
-
-// ---------- live match-count preview + URL query state ----------
-// As the builder tree changes, debounce a cheap count-only request so the
-// user sees roughly how many patients the query-in-progress matches before
-// clicking Search, and mirror the cleaned query into the URL (?q=...&all=1)
-// so it's bookmarkable/shareable and survives a reload.
-
-let liveCountTimer = null;
-let liveCountSeq = 0;
-
-function scheduleLiveCount() {
-  clearTimeout(liveCountTimer);
-  liveCountTimer = setTimeout(fetchLiveCount, 300);
-}
-
-function syncQueryToUrl(cleaned, includeNonTcia) {
-  const params = new URLSearchParams();
-  if (Array.isArray(cleaned.rules) && cleaned.rules.length) {
-    params.set("q", JSON.stringify(cleaned));
-  }
-  if (includeNonTcia) params.set("all", "1");
-  const qs = params.toString();
-  history.replaceState(null, "", qs ? `?${qs}` : location.pathname);
-}
-
-async function fetchLiveCount() {
-  const el = document.getElementById("live-count");
-  if (!el) return;
-  const cleaned = cleanQuery(rootGroup) || { op: "and", rules: [] };
-  const includeNonTcia = document.getElementById("include-non-tcia").checked;
-  syncQueryToUrl(cleaned, includeNonTcia);
-
-  if (!cleaned.rules.length) { el.textContent = ""; el.classList.remove("loading"); return; }
-
-  const seq = ++liveCountSeq;
-  el.textContent = "…";
-  el.classList.add("loading");
-  try {
-    const res = await fetch("/api/count", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ query: cleaned, include_non_tcia: includeNonTcia }),
-    }).then(r => r.json());
-    if (seq !== liveCountSeq) return; // superseded by a later edit
-    el.classList.remove("loading");
-    el.textContent = res.error ? "" : `≈ ${res.total.toLocaleString()} matching patient${res.total === 1 ? "" : "s"}`;
-  } catch (e) {
-    if (seq !== liveCountSeq) return;
-    el.classList.remove("loading");
-    el.textContent = "";
-  }
-}
-
-function loadQueryFromUrl() {
-  const params = new URLSearchParams(location.search);
-  document.getElementById("include-non-tcia").checked = params.get("all") === "1";
-  const q = params.get("q");
-  if (!q) return;
-  try {
-    const tree = JSON.parse(q);
-    if (tree && Array.isArray(tree.rules)) rootGroup = normalizeGroup(tree, []);
-  } catch (e) {
-    // malformed ?q= — fall back to the default query
-  }
 }
 
 function countRules(node) {
@@ -345,16 +357,7 @@ function renderRule(rule, parent) {
     if (op === rule.op) o.selected = true;
     opSel.appendChild(o);
   }
-  opSel.onchange = (e) => {
-    rule.op = e.target.value;
-    const isMulti = rule.op === "in" || rule.op === "not_in";
-    // Keep rule.value the right shape when crossing the single/multi boundary
-    // (e.g. "Equals" <-> "In list") so a stray array/scalar never reaches the
-    // backend under the wrong operator.
-    if (isMulti && !Array.isArray(rule.value)) rule.value = rule.value ? [rule.value] : [];
-    else if (!isMulti && Array.isArray(rule.value)) rule.value = rule.value[0] ?? "";
-    render();
-  };
+  opSel.onchange = (e) => { rule.op = e.target.value; render(); };
   el.appendChild(opSel);
 
   // Value input depends on field type and op
@@ -400,13 +403,9 @@ function makeValueInput(rule, spec) {
       if (Boolean(rule.value) === v.v) o.selected = true;
       sel.appendChild(o);
     }
-    sel.onchange = (e) => { rule.value = e.target.value === "true"; scheduleLiveCount(); };
+    sel.onchange = (e) => { rule.value = e.target.value === "true"; };
     if (rule.value === "" || rule.value === undefined) rule.value = true;
     return sel;
-  }
-
-  if (spec.type === "enum" && (rule.op === "in" || rule.op === "not_in")) {
-    return makeEnumMultiInput(rule, spec);
   }
 
   if (spec.type === "enum") {
@@ -425,7 +424,7 @@ function makeValueInput(rule, spec) {
         sel.appendChild(o);
       }
     });
-    sel.onchange = (e) => { rule.value = e.target.value; scheduleLiveCount(); };
+    sel.onchange = (e) => { rule.value = e.target.value; };
     return sel;
   }
 
@@ -438,10 +437,10 @@ function makeValueInput(rule, spec) {
     rule.value = v;
     const a = document.createElement("input");
     a.type = "number"; a.placeholder = "min"; a.value = v[0]; a.className = "value"; a.style.flex = "1";
-    a.oninput = (e) => { rule.value[0] = e.target.value === "" ? "" : +e.target.value; scheduleLiveCount(); };
+    a.oninput = (e) => { rule.value[0] = e.target.value === "" ? "" : +e.target.value; };
     const b = document.createElement("input");
     b.type = "number"; b.placeholder = "max"; b.value = v[1]; b.className = "value"; b.style.flex = "1";
-    b.oninput = (e) => { rule.value[1] = e.target.value === "" ? "" : +e.target.value; scheduleLiveCount(); };
+    b.oninput = (e) => { rule.value[1] = e.target.value === "" ? "" : +e.target.value; };
     wrap.appendChild(a); wrap.appendChild(b);
     return wrap;
   }
@@ -450,16 +449,9 @@ function makeValueInput(rule, spec) {
   inp.className = "value";
   inp.type = spec.type === "number" ? "number" : "text";
   inp.value = rule.value ?? "";
-  if (spec.type === "number") {
-    inp.placeholder = "value";
-  } else if (rule.op === "contains") {
-    inp.placeholder = 'comma-separated terms, e.g. lung, breast, "stage IV"';
-  } else {
-    inp.placeholder = "search…";
-  }
+  inp.placeholder = spec.type === "number" ? "value" : "search…";
   inp.oninput = (e) => {
     rule.value = spec.type === "number" ? (e.target.value === "" ? "" : +e.target.value) : e.target.value;
-    scheduleLiveCount();
   };
 
   if (spec.type === "text") {
@@ -485,79 +477,6 @@ function makeValueInput(rule, spec) {
   return inp;
 }
 
-// ---------- enum "In list" / "Not in list" multi-value picker ----------
-// A checkbox-list popover (values + counts, same source as the single-select
-// and text datalist) rather than a native <select multiple>, which needs an
-// undiscoverable ctrl/cmd-click to pick more than one option.
-
-function makeEnumMultiInput(rule, spec) {
-  if (!Array.isArray(rule.value)) rule.value = rule.value ? [rule.value] : [];
-
-  const wrap = document.createElement("span");
-  wrap.className = "value value-multi";
-
-  const btn = document.createElement("button");
-  btn.type = "button";
-  btn.className = "multi-toggle";
-  updateMultiToggleLabel(btn, rule.value);
-  btn.onclick = (e) => { e.stopPropagation(); showEnumMultiPopover(btn, rule); };
-  wrap.appendChild(btn);
-
-  return wrap;
-}
-
-function updateMultiToggleLabel(btn, values) {
-  if (!values.length) { btn.textContent = "— select — ▾"; return; }
-  const shown = values.slice(0, 2).join(", ");
-  const extra = values.length > 2 ? ` +${values.length - 2} more` : "";
-  btn.textContent = `${shown}${extra} ▾`;
-}
-
-function showEnumMultiPopover(anchorEl, rule) {
-  document.getElementById("enum-multi-popover")?.remove();
-
-  const pop = document.createElement("div");
-  pop.id = "enum-multi-popover";
-  pop.className = "enum-multi-popover";
-  pop.innerHTML = `<div class="enum-multi-loading">loading…</div>`;
-  anchorEl.parentElement.appendChild(pop);
-
-  function onDocMouseDown(e) {
-    if (!pop.contains(e.target) && e.target !== anchorEl) cleanup();
-  }
-  function cleanup() {
-    document.removeEventListener("mousedown", onDocMouseDown, true);
-    pop.remove();
-  }
-  // Deferred so the click that opened the popover doesn't also close it.
-  setTimeout(() => document.addEventListener("mousedown", onDocMouseDown, true), 0);
-
-  loadValues(rule.field).then(values => {
-    pop.innerHTML = "";
-    if (!values.length) {
-      pop.innerHTML = `<div class="enum-multi-empty">No values available.</div>`;
-      return;
-    }
-    for (const v of values) {
-      const row = document.createElement("label");
-      row.className = "enum-multi-row";
-      const cb = document.createElement("input");
-      cb.type = "checkbox";
-      cb.checked = rule.value.includes(v.value);
-      cb.onchange = () => {
-        const set = new Set(rule.value);
-        if (cb.checked) set.add(v.value); else set.delete(v.value);
-        rule.value = [...set];
-        updateMultiToggleLabel(anchorEl, rule.value);
-        scheduleLiveCount();
-      };
-      row.appendChild(cb);
-      row.appendChild(document.createTextNode(` ${v.value} (${v.count.toLocaleString()})`));
-      pop.appendChild(row);
-    }
-  });
-}
-
 async function loadValues(field) {
   if (valueCache[field]) return valueCache[field];
   const res = await fetch(`/api/values?field=${encodeURIComponent(field)}`).then(r => r.json());
@@ -567,47 +486,19 @@ async function loadValues(field) {
 
 // ---------- search ----------
 
-// Splits "lung, breast, \"stage IV, advanced\"" into ["lung", "breast",
-// "stage IV, advanced"] — a comma-delimited term list where a term can itself
-// contain a comma if wrapped in double quotes. Used by the "Contains" text
-// operator so one rule can search for any of several substrings.
-function parseContainsTerms(raw) {
-  const terms = [];
-  let cur = "";
-  let inQuotes = false;
-  for (const ch of raw) {
-    if (ch === '"') { inQuotes = !inQuotes; continue; }
-    if (ch === "," && !inQuotes) { terms.push(cur.trim()); cur = ""; continue; }
-    cur += ch;
-  }
-  terms.push(cur.trim());
-  return terms.filter(t => t.length > 0);
-}
-
 function cleanQuery(node) {
   if (node.rules) {
     const rules = node.rules.map(cleanQuery).filter(Boolean);
     if (!rules.length) return null;
     return { op: node.op, rules };
   }
-  if (node.op === "contains" && typeof node.value === "string") {
-    const terms = parseContainsTerms(node.value);
-    if (!terms.length) return null;
-    return { field: node.field, op: node.op, value: terms };
-  }
-  if (Array.isArray(node.value)) {
-    // An empty "In list"/"Not in list" selection (no checkboxes ticked yet) is
-    // an incomplete rule, same as an empty text/number value — drop it rather
-    // than sending a value the backend rejects.
-    if (!node.value.length || node.value.some(v => v === "" || v === null || v === undefined)) {
-      return null;
-    }
-    return { field: node.field, op: node.op, value: node.value };
-  }
   if (node.value === "" || node.value === undefined || node.value === null) {
     if (node.op === "is_null" || node.op === "is_not_null") {
       return { field: node.field, op: node.op };
     }
+    return null;
+  }
+  if (Array.isArray(node.value) && node.value.some(v => v === "" || v === null || v === undefined)) {
     return null;
   }
   return { field: node.field, op: node.op, value: node.value };
@@ -618,12 +509,16 @@ async function runSearch() {
   status.textContent = "searching…";
   const cleaned = cleanQuery(rootGroup) || { op: "and", rules: [] };
   const includeNonTcia = document.getElementById("include-non-tcia").checked;
-  const body = { query: cleaned, limit: pageSize, offset: currentPage * pageSize, include_non_tcia: includeNonTcia };
+  const body = {
+    query: cleaned, limit: pageSize, offset: currentPage * pageSize,
+    include_non_tcia: includeNonTcia, age_sources: ageSourcesPayload(),
+  };
 
   // Remember what produced these results; match status is query-dependent, so
   // drop the per-patient dataset cache (selections themselves persist).
   lastQuery = cleaned;
   lastIncludeNonTcia = includeNonTcia;
+  lastAgeSources = body.age_sources;
   lastActiveQuery = Array.isArray(cleaned.rules) && cleaned.rules.length > 0;
   patientDatasetsCache = {};
   try {
@@ -635,8 +530,7 @@ async function runSearch() {
     if (res.error) { status.textContent = `error: ${res.error}`; return; }
     lastTotal = res.total;
     renderResults(res);
-    renderQuerySummary(lastQuery, lastIncludeNonTcia);
-    status.textContent = `${res.total.toLocaleString()} matches`;
+    status.textContent = `${res.total.toLocaleString()} matches (${res.distinct_patients.toLocaleString()} distinct patients)`;
   } catch (e) {
     status.textContent = `error: ${e.message}`;
   }
@@ -644,6 +538,15 @@ async function runSearch() {
 
 function renderResults(res) {
   document.getElementById("total").textContent = res.total.toLocaleString();
+  // `total` counts (patient, collection) membership rows, which over-counts
+  // anyone matched in multiple collections — show the deduplicated figure
+  // alongside it rather than implying they're the same number.
+  const distinctEl = document.getElementById("distinct-total");
+  if (distinctEl) {
+    distinctEl.textContent = res.total === res.distinct_patients
+      ? ""
+      : ` (${res.distinct_patients.toLocaleString()} distinct patients)`;
+  }
   const thead = document.querySelector("#results thead");
   const tbody = document.querySelector("#results tbody");
   thead.innerHTML = "";
@@ -663,10 +566,9 @@ function renderResults(res) {
   const thExpand = document.createElement("th");
   thExpand.className = "expand-col";
   tr.appendChild(thExpand);
-  const COLUMN_LABELS = { collection: "dataset", patient_collection_count: "dataset_count" };
   for (const c of res.columns) {
     const th = document.createElement("th");
-    th.textContent = COLUMN_LABELS[c] || c;
+    th.textContent = c;
     tr.appendChild(th);
   }
   thead.appendChild(tr);
@@ -680,6 +582,7 @@ function renderResults(res) {
     const pcb = document.createElement("input");
     pcb.type = "checkbox";
     pcb.className = "patient-check";
+    pcb.dataset.key = rowKey(row);
     pcb.dataset.pid = row.patient_id ?? "";
     pcb.dataset.collection = row.collection ?? "";
     pcb.title = selectAllActive
@@ -687,7 +590,7 @@ function renderResults(res) {
       : "Select this patient (and all its collections)";
     pcb.onchange = () => {
       if (selectAllActive) bulkToggle(row.patient_id, row.collection, true, pcb.checked);
-      else onPatientToggle(row.patient_id, row.collection, pcb);
+      else onPatientToggle(row, pcb);
     };
     tdSel.appendChild(pcb);
     r.appendChild(tdSel);
@@ -705,7 +608,7 @@ function renderResults(res) {
     for (const c of res.columns) {
       const td = document.createElement("td");
       const v = row[c];
-      if (c === "in_idc" || c === "in_cda") {
+      if (c === "has_public_dicom" || c === "has_clinical" || c === "has_controlled_data" || c === "has_public_non_dicom" || c === "has_imaging") {
         td.className = "checkmark " + (v ? "yes" : "no");
         td.textContent = v ? "✓" : "—";
       } else if (v === null || v === undefined || v === "") {
@@ -730,147 +633,72 @@ function renderResults(res) {
   refreshSelection();
 }
 
-// ---------- query summary (human-readable recap above the results) ----------
-// Renders the query that produced the *current* results (lastQuery/
-// lastIncludeNonTcia, set by runSearch) as chips joined by AND/OR connectors,
-// with nested groups shown as a bracketed cluster — a readable counterpart to
-// the raw rule tree in the builder above.
-
-const NUM_SYMBOLS = { "=": "=", "!=": "≠", "<": "<", "<=": "≤", ">": ">", ">=": "≥" };
-const TEXT_VERBS = { contains: "contains", starts_with: "starts with", equals: "is", not_equals: "is not" };
-
-function describeRule(rule) {
-  const spec = FIELD_MAP[rule.field];
-  const label = spec ? spec.label : rule.field;
-  const op = rule.op;
-
-  if (op === "is_null") return `${label} is empty`;
-  if (op === "is_not_null") return `${label} is set`;
-
-  if (spec && spec.type === "bool") {
-    const truthy = rule.value === true || rule.value === "true" || rule.value === 1;
-    return truthy ? label : `Not ${label.charAt(0).toLowerCase()}${label.slice(1)}`;
-  }
-
-  if (spec && spec.type === "number" && op === "between") {
-    const v = Array.isArray(rule.value) ? rule.value : ["", ""];
-    return `${label} between ${v[0]} and ${v[1]}`;
-  }
-
-  if (Array.isArray(rule.value)) {
-    const joined = rule.value.map(v => `"${v}"`).join(", ");
-    if (op === "contains") return `${label} contains any of ${joined}`;
-    return `${label} is ${op === "not_in" ? "not " : ""}one of ${joined}`;
-  }
-
-  if (spec && spec.type === "number" && NUM_SYMBOLS[op]) {
-    return `${label} ${NUM_SYMBOLS[op]} ${rule.value}`;
-  }
-
-  const verb = TEXT_VERBS[op] || op;
-  const val = spec && spec.type === "text" ? `"${rule.value}"` : rule.value;
-  return `${label} ${verb} ${val}`;
-}
-
-function renderSummaryGroup(group, nested) {
-  const wrap = document.createElement("span");
-  wrap.className = nested ? "qs-group qs-group-nested" : "qs-group";
-  group.rules.forEach((node, i) => {
-    if (i > 0) {
-      const conn = document.createElement("span");
-      conn.className = "qs-connector";
-      conn.textContent = group.op === "or" ? "or" : "and";
-      wrap.appendChild(conn);
-    }
-    if (node.rules) {
-      wrap.appendChild(renderSummaryGroup(node, true));
-    } else {
-      const chip = document.createElement("span");
-      chip.className = "qs-chip";
-      chip.textContent = describeRule(node);
-      wrap.appendChild(chip);
-    }
-  });
-  return wrap;
-}
-
-function renderQuerySummary(query, includeNonTcia) {
-  const el = document.getElementById("query-summary");
-  if (!el) return;
-  el.innerHTML = "";
-  el.classList.remove("empty");
-
-  const hasRules = query && Array.isArray(query.rules) && query.rules.length > 0;
-  if (!hasRules && !includeNonTcia) {
-    el.classList.add("empty");
-    el.textContent = "Showing all patients — no filters applied.";
-    return;
-  }
-
-  const label = document.createElement("span");
-  label.className = "qs-label";
-  label.textContent = "Showing:";
-  el.appendChild(label);
-
-  if (hasRules) el.appendChild(renderSummaryGroup(query, false));
-
-  if (includeNonTcia) {
-    const chip = document.createElement("span");
-    chip.className = "qs-chip qs-chip-muted";
-    chip.textContent = "including non-TCIA datasets";
-    el.appendChild(chip);
-  }
-}
-
 // ---------- selection state ----------
-// A selection is a set of (patient, collection) pairs. The patient checkbox is
-// the parent: checking it selects every collection under that patient (fetched
+// A selection is a set of (person, collection) pairs. The patient checkbox is
+// the parent: checking it selects every collection for that person (fetched
 // lazily); the collection checkboxes in the expand panel are the children.
+//
+// Rows are keyed by `participant_key` — the bundle's curated, evidence-backed
+// person identity — not by the raw displayed patient_id, since the same-looking
+// bare ID in two different collections is not assumed to be the same person
+// (see /api/patient_datasets). Clinical-only rows (no participant_key) fall
+// back to a (collection, patient_id) composite key.
 
-let patientDatasetsCache = {};     // pid -> datasets[] (from the endpoint)
-const selected = new Map();        // pid -> Set(collection)
+function rowKey(row) {
+  return row.participant_key || `clinical:${row.collection ?? ""}|${row.patient_id ?? ""}`;
+}
 
-async function loadPatientDatasets(pid, collection) {
-  if (patientDatasetsCache[pid]) return patientDatasetsCache[pid];
+let patientDatasetsCache = {};     // row key -> datasets[] (from the endpoint)
+const selected = new Map();        // row key -> Set(collection)
+
+async function loadPatientDatasets(row) {
+  const key = rowKey(row);
+  if (patientDatasetsCache[key]) return patientDatasetsCache[key];
   const res = await fetch("/api/patient_datasets", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
-      patient_id: pid ?? "", collection: collection ?? "",
-      query: lastQuery, include_non_tcia: lastIncludeNonTcia,
+      participant_key: row.participant_key ?? "",
+      patient_id: row.patient_id ?? "", collection: row.collection ?? "",
+      query: lastQuery, include_non_tcia: lastIncludeNonTcia, age_sources: lastAgeSources,
     }),
   }).then(r => r.json());
-  patientDatasetsCache[pid] = res.datasets || [];
-  return patientDatasetsCache[pid];
+  patientDatasetsCache[key] = res.datasets || [];
+  return patientDatasetsCache[key];
 }
 
-async function onPatientToggle(pid, collection, checkbox) {
+async function onPatientToggle(row, checkbox) {
+  const key = rowKey(row);
   if (checkbox.checked) {
-    const ds = await loadPatientDatasets(pid, collection);
+    const ds = await loadPatientDatasets(row);
     // Only the collections that match the active search (all, if no filter).
     const chosen = ds.filter(d => d.matches_search).map(d => d.collection);
-    if (chosen.length) selected.set(pid, new Set(chosen));
-    else selected.delete(pid);
+    if (chosen.length) selected.set(key, new Set(chosen));
+    else selected.delete(key);
   } else {
-    selected.delete(pid);
+    selected.delete(key);
   }
   refreshSelection();
 }
 
-function onCollectionToggle(pid, coll, checkbox) {
-  let set = selected.get(pid);
-  if (!set) { set = new Set(); selected.set(pid, set); }
+function onCollectionToggle(key, coll, checkbox) {
+  let set = selected.get(key);
+  if (!set) { set = new Set(); selected.set(key, set); }
   if (checkbox.checked) set.add(coll); else set.delete(coll);
-  if (set.size === 0) selected.delete(pid);
+  if (set.size === 0) selected.delete(key);
   refreshSelection();
 }
 
 // ---------- "select all N matches" bulk mode ----------
 // Everything matching the search is included by default (scope "matching": just
 // the rows that satisfy the query, same as the table; scope "all": every
-// collection each matched patient belongs to). Any row/collection checkbox can
-// still be toggled to carve out an exception — `bulkOverrides` remembers only
-// the exceptions, not the whole (potentially 100k-row) selection.
+// collection each matched patient belongs to — resolved server-side via the
+// bundle's curated participant_group_id). Any row/collection checkbox can still
+// be toggled to carve out an exception — `bulkOverrides` remembers only the
+// exceptions, not the whole (potentially 100k-row) selection. Pairs are keyed by
+// the raw (patient_id, collection) shown in that row, not by participant_key —
+// unlike the explicit-selection `selected` map, this travels straight to
+// /api/manifest's bulk resolution, which works in those terms.
 
 function resetBulkSelection() {
   selectAllActive = false;
@@ -959,8 +787,8 @@ function refreshSelection() {
       cb.indeterminate = false;
       return;
     }
-    const set = selected.get(cb.dataset.pid);
-    const total = patientDatasetsCache[cb.dataset.pid]?.length;
+    const set = selected.get(cb.dataset.key);
+    const total = patientDatasetsCache[cb.dataset.key]?.length;
     if (!set || set.size === 0) {
       cb.checked = false; cb.indeterminate = false;
     } else if (total != null && set.size >= total) {
@@ -974,7 +802,7 @@ function refreshSelection() {
       cb.checked = bulkIsIncluded(cb.dataset.pid, cb.dataset.coll, cb.dataset.matches === "true");
       return;
     }
-    cb.checked = !!selected.get(cb.dataset.pid)?.has(cb.dataset.coll);
+    cb.checked = !!selected.get(cb.dataset.key)?.has(cb.dataset.coll);
   });
 
   const el = document.getElementById("selection-info");
@@ -994,79 +822,6 @@ function refreshSelection() {
   el.textContent = patients
     ? `${patients} patient${patients > 1 ? "s" : ""}, ${colls} collection${colls > 1 ? "s" : ""} selected · `
     : "";
-}
-
-// ---------- manifest generation ----------
-// Builds a TCIA/NBIA download manifest (.tcia) for the current selection: each
-// (patient, collection) pair resolves to SeriesInstanceUIDs server-side, falling
-// back to the collection's public link when no DICOM series exist for it.
-
-async function handleGenerateManifest() {
-  const status = document.getElementById("manifest-status");
-  let body;
-
-  if (selectAllActive) {
-    const overrides = [];
-    bulkOverrides.forEach((include, key) => {
-      const i = key.indexOf("␟");
-      overrides.push({ patient_id: key.slice(0, i), collection: key.slice(i + 1), include });
-    });
-    body = { query: lastQuery, include_non_tcia: lastIncludeNonTcia, scope: selectAllScope, overrides };
-  } else {
-    const selection = {};
-    selected.forEach((collections, pid) => {
-      if (collections.size) selection[pid] = [...collections];
-    });
-    if (!Object.keys(selection).length) {
-      status.textContent = "Select at least one patient first.";
-      return;
-    }
-    body = { selection };
-  }
-
-  status.textContent = "Generating manifest…";
-  try {
-    const res = await fetch("/api/manifest", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    }).then(r => r.json());
-    if (res.error) { status.textContent = `error: ${res.error}`; return; }
-
-    const blob = new Blob([res.manifest], { type: "text/csv" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = res.filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
-
-    const parts = [`${res.series_count} series downloaded to ${res.filename}`];
-    if (typeof res.matched_patients === "number") {
-      // Bulk "select all" response: aggregate counts only, no per-pair arrays.
-      parts.unshift(`${res.matched_patients.toLocaleString()} patients, ${res.total_pairs.toLocaleString()} collection-selections`);
-      if (res.image_fallback_pairs) parts.push(`${res.image_fallback_pairs.toLocaleString()} used per-slide image URLs`);
-      if (res.dataset_fallback_pairs) parts.push(`${res.dataset_fallback_pairs.toLocaleString()} used a dataset-level download link`);
-      if (res.unresolved_pairs) {
-        const colls = res.unresolved_collections.length
-          ? ` (${res.unresolved_collections.slice(0, 5).join(", ")}${res.unresolved_collections.length > 5 ? ", …" : ""})`
-          : "";
-        parts.push(`${res.unresolved_pairs.toLocaleString()} selections skipped${colls}`);
-      }
-    } else {
-      if (res.fallback_count) {
-        parts.push(`${res.fallback_count} collection link(s) included in place of series for ${res.fallback.length} non-DICOM selection(s)`);
-      }
-      if (res.unresolved.length) {
-        parts.push(`${res.unresolved.length} selection(s) skipped (no series or link found)`);
-      }
-    }
-    status.textContent = parts.join(" · ");
-  } catch (e) {
-    status.textContent = `error: ${e.message}`;
-  }
 }
 
 // ---------- expandable per-patient dataset detail ----------
@@ -1091,7 +846,7 @@ async function toggleDetail(rowEl, btn, row, colspan) {
   rowEl.after(detail);
 
   try {
-    const datasets = await loadPatientDatasets(row.patient_id, row.collection);
+    const datasets = await loadPatientDatasets(row);
     td.innerHTML = "";
     td.appendChild(renderPatientDatasets(row, datasets));
     refreshSelection();
@@ -1101,8 +856,8 @@ async function toggleDetail(rowEl, btn, row, colspan) {
 }
 
 const SOURCE_LABELS = [
-  ["in_idc", "IDC"], ["in_pathdb", "PathDB"], ["in_nifti", "NIfTI"],
-  ["in_controlled", "Controlled"], ["in_manifest", "Manifest"], ["in_cda", "CDA"],
+  ["has_public_dicom", "Public DICOM (IDC)"], ["has_public_non_dicom", "Public non-DICOM"],
+  ["has_controlled_data", "Controlled"], ["has_clinical", "Clinical"],
 ];
 
 function renderPatientDatasets(row, datasets) {
@@ -1132,13 +887,13 @@ function renderPatientDatasets(row, datasets) {
     const sources = SOURCE_LABELS.filter(([k]) => d[k]).map(([, l]) => l).join(", ");
     const fields = [
       ["Title", d.title],
-      ["Access", d.access_level],
       ["Sources", sources],
       ["Diagnosis", d.diagnosis],
       ["Cancer type", d.cancer_types],
-      ["Anatomy / body part", d.body_parts],
       ["Modalities", d.modalities],
       ["Stage", d.stage],
+      ["Grade", d.grade],
+      ["Vital status", d.vital_status],
       ["Dataset subjects", d.subjects],
       ["Program", d.program],
     ].filter(([, v]) => v !== null && v !== undefined && v !== "");
@@ -1151,15 +906,16 @@ function renderPatientDatasets(row, datasets) {
     const ccb = document.createElement("input");
     ccb.type = "checkbox";
     ccb.className = "collection-check";
-    ccb.dataset.pid = row.patient_id ?? "";
+    ccb.dataset.key = rowKey(row);
     ccb.dataset.coll = d.collection;
+    ccb.dataset.pid = d.patient_id;
     ccb.dataset.matches = String(!!d.matches_search);
     ccb.title = selectAllActive
       ? "Included in the bulk selection — uncheck to leave this one out"
       : "Select this collection for this patient";
     ccb.onchange = () => {
-      if (selectAllActive) bulkToggle(row.patient_id, d.collection, !!d.matches_search, ccb.checked);
-      else onCollectionToggle(row.patient_id, d.collection, ccb);
+      if (selectAllActive) bulkToggle(d.patient_id, d.collection, !!d.matches_search, ccb.checked);
+      else onCollectionToggle(rowKey(row), d.collection, ccb);
     };
     name.appendChild(ccb);
     name.appendChild(document.createTextNode(" " + d.collection));
@@ -1202,6 +958,86 @@ function makeLink(href, text) {
   a.rel = "noopener";
   a.textContent = text;
   return a;
+}
+
+// ---------- manifest generation ----------
+// Builds a download manifest for the current selection: each (patient_id,
+// collection) pair resolves server-side to real DICOM SeriesInstanceUIDs where
+// available, falling back to a direct asset URL, falling back to the
+// collection's TCIA page — see app.py's _build_manifest.
+
+async function handleGenerateManifest() {
+  const status = document.getElementById("manifest-status");
+  let body;
+
+  if (selectAllActive) {
+    const overrides = [];
+    bulkOverrides.forEach((include, key) => {
+      const i = key.indexOf("␟");
+      overrides.push({ patient_id: key.slice(0, i), collection: key.slice(i + 1), include });
+    });
+    body = {
+      query: lastQuery, include_non_tcia: lastIncludeNonTcia, age_sources: lastAgeSources,
+      scope: selectAllScope, overrides,
+    };
+  } else {
+    const selection = [];
+    selected.forEach((collections, key) => {
+      const ds = patientDatasetsCache[key] || [];
+      for (const d of ds) {
+        if (collections.has(d.collection)) selection.push({ patient_id: d.patient_id, collection: d.collection });
+      }
+    });
+    if (!selection.length) {
+      status.textContent = "Select at least one patient first.";
+      return;
+    }
+    body = { selection };
+  }
+
+  status.textContent = "Generating manifest…";
+  try {
+    const res = await fetch("/api/manifest", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }).then(r => r.json());
+    if (res.error) { status.textContent = `error: ${res.error}`; return; }
+
+    const blob = new Blob([res.manifest], { type: "text/csv" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = res.filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+
+    const parts = [`${res.series_count} series downloaded to ${res.filename}`];
+    if (typeof res.matched_patients === "number") {
+      // Bulk "select all" response: aggregate counts only, no per-pair arrays.
+      parts.unshift(`${res.matched_patients.toLocaleString()} patients, ${res.total_pairs.toLocaleString()} collection-selections`);
+      if (res.image_fallback_pairs) parts.push(`${res.image_fallback_pairs.toLocaleString()} used direct asset URLs`);
+      if (res.dataset_fallback_pairs) parts.push(`${res.dataset_fallback_pairs.toLocaleString()} used a dataset-level download link`);
+      if (res.unresolved_pairs) {
+        const colls = res.unresolved_collections.length
+          ? ` (${res.unresolved_collections.slice(0, 5).join(", ")}${res.unresolved_collections.length > 5 ? ", …" : ""})`
+          : "";
+        parts.push(`${res.unresolved_pairs.toLocaleString()} selections skipped${colls}`);
+      }
+    } else {
+      if (res.fallback_count) {
+        parts.push(`${res.fallback_count} link(s) included in place of series for ${res.fallback.length} non-DICOM selection(s)`);
+      }
+      if (res.unresolved.length) {
+        parts.push(`${res.unresolved.length} selection(s) skipped (no series or link found)`);
+      }
+    }
+    status.textContent = parts.join(" · ");
+  } catch (e) {
+    status.textContent = `error: ${e.message}`;
+  }
 }
 
 init();

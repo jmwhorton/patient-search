@@ -1,0 +1,12 @@
+services:
+  patient-search:
+    build:
+      context: ..
+      dockerfile: patient-search/Dockerfile
+    ports:
+      - "5050:5050"
+    volumes:
+      - ./cache:/app/cache
+    environment:
+      - TCIA_V2_INSTALL_DIR=/app/cache/tcia-metadata-v2-latest
+    restart: unless-stopped
