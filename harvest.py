@@ -15,7 +15,8 @@ SeriesInstanceUIDs from IDC (via the idc-index package's local series index
 — not in any installed bundle file) and controlled-access collections, plus
 direct asset URLs for public non-DICOM data (pathology, NIfTI, etc).
 
-Install/refresh the source bundle first (from the tcia-query-skill repo root):
+Install/refresh the source bundle first (from a sibling tcia-query-skill
+checkout — see config.py's TCIA_QUERY_SKILL_DIR):
     python3 scripts/tcia_v2_bundle.py install --profile research_detail
 
 Then, from inside the patient-search directory:
@@ -40,6 +41,7 @@ from config import (
     PATIENT_SEARCH_DB,
     PUBLIC_NON_DICOM_DB,
     SNAPSHOT_DB,
+    TCIA_QUERY_SKILL_DIR,
     clean_program_name,
 )
 
@@ -129,8 +131,11 @@ def _require_source_dbs() -> None:
         raise SystemExit(
             "TCIA metadata v2 bundle is not installed; missing:\n"
             f"{names}\n"
-            "From the tcia-query-skill repo root, run:\n"
-            "  python3 scripts/tcia_v2_bundle.py install --profile research_detail"
+            f"Install it by running, from {TCIA_QUERY_SKILL_DIR}:\n"
+            "  python3 scripts/tcia_v2_bundle.py install --profile research_detail\n"
+            f"(resolved tcia-query-skill checkout: {TCIA_QUERY_SKILL_DIR} — override "
+            "with TCIA_QUERY_SKILL_DIR, or set TCIA_V2_INSTALL_DIR directly if an "
+            "install already exists elsewhere)"
         )
 
 

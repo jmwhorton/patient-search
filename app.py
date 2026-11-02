@@ -1,6 +1,7 @@
 """Patient-centric search over a harvested copy of the TCIA metadata v2 bundle.
 
-Install/refresh the source bundle, then (re)build the harvest (from the repo root):
+Install/refresh the source bundle (from a sibling tcia-query-skill checkout —
+see config.py's TCIA_QUERY_SKILL_DIR), then (re)build the harvest:
     python3 scripts/tcia_v2_bundle.py install --profile research_detail
     cd patient-search && python3 harvest.py
 
@@ -109,9 +110,9 @@ def get_db() -> sqlite3.Connection:
                 "Harvested patient_search database is missing. From the patient-search "
                 "directory, run:\n"
                 "  python3 harvest.py\n"
-                "(install/refresh the source bundle first with "
-                "`python3 scripts/tcia_v2_bundle.py install --profile research_detail` "
-                "from the repo root if needed)"
+                "(install/refresh the source bundle first from your tcia-query-skill "
+                "checkout if needed: `python3 scripts/tcia_v2_bundle.py install "
+                "--profile research_detail`)"
             )
         db = sqlite3.connect(f"file:{PATIENT_SEARCH_DB}?mode=ro", uri=True)
         db.row_factory = sqlite3.Row

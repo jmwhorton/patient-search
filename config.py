@@ -3,16 +3,29 @@ import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-REPO_ROOT = ROOT.parent
 
-# Installed TCIA metadata v2 release bundle (see scripts/tcia_v2_bundle.py and
-# references/snapshots.md in the repo root). Install/refresh with:
+# patient-search is expected to sit *alongside* a tcia-query-skill checkout,
+# not nested inside it:
+#   work/
+#     tcia-query-skill/   (scripts/tcia_v2_bundle.py, cache/)
+#     patient-search/     (this directory)
+# Override with TCIA_QUERY_SKILL_DIR if that checkout lives somewhere else
+# (a different sibling name, or not alongside this repo at all).
+TCIA_QUERY_SKILL_DIR = Path(
+    os.environ.get("TCIA_QUERY_SKILL_DIR") or (ROOT.parent / "tcia-query-skill")
+)
+
+# Installed TCIA metadata v2 release bundle (see
+# <tcia-query-skill>/scripts/tcia_v2_bundle.py and
+# <tcia-query-skill>/references/snapshots.md). Install/refresh with:
 #   python3 scripts/tcia_v2_bundle.py install --profile research_detail
-# Override with TCIA_V2_INSTALL_DIR to point at an install dir the parent skill
-# already manages, matching that script's own env var convention.
+# (run from inside the tcia-query-skill checkout). Override with
+# TCIA_V2_INSTALL_DIR to point at an install dir directly — e.g. one a
+# colleague or CI job already manages — bypassing TCIA_QUERY_SKILL_DIR
+# entirely, matching that script's own env var convention.
 V2_INSTALL_DIR = Path(
     os.environ.get("TCIA_V2_INSTALL_DIR")
-    or (REPO_ROOT / "cache" / "tcia-metadata-v2-latest")
+    or (TCIA_QUERY_SKILL_DIR / "cache" / "tcia-metadata-v2-latest")
 )
 
 SNAPSHOT_DB = V2_INSTALL_DIR / "tcia_snapshot.sqlite"

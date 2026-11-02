@@ -1,7 +1,8 @@
 #!/bin/sh
 # Fetches/refreshes the TCIA metadata v2 release bundle, re-harvests the
 # patient_search database from it, then execs the real command (gunicorn).
-# Reuses the skill's own installer (scripts/tcia_v2_bundle.py) rather than
+# Reuses the skill's own installer (tcia_v2_bundle.py, bind-mounted in from a
+# sibling tcia-query-skill checkout — see docker-compose.yml) rather than
 # reimplementing fetch and hash verification here.
 set -e
 
