@@ -30,6 +30,10 @@ htmlcov/
 .env
 .env.*
 
+# Harvested patient_search database (rebuild with harvest.py)
+data/patient_search.sqlite
+data/patient_search.sqlite.tmp
+
 # Editors / OS
 .vscode/
 .idea/

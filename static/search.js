@@ -31,7 +31,12 @@ let lastTotal = 0;
 // Query that produced the current results — used to color/cascade dataset cards.
 let lastQuery = { op: "and", rules: [] };
 let lastIncludeNonTcia = false;
+let lastAgeSources = [];
 let lastActiveQuery = false;
+
+// Advanced options: age-source priority list, top = highest priority.
+// Each entry: {key, label, included}. Sent with every search/detail request.
+let ageSourceOrder = [];
 
 // ---------- init ----------
 
@@ -40,13 +45,9 @@ async function init() {
   FIELDS = fieldsRes.fields;
   FIELDS.forEach(f => FIELD_MAP[f.key] = f);
 
-  const stats = await fetch("/api/stats").then(r => r.json());
-  const fmt = n => (n ?? "?").toLocaleString?.() ?? "?";
-  document.getElementById("stats").innerHTML =
-    `<strong>TCIA:</strong> ${fmt(stats.tcia_patients)} patients across ${fmt(stats.tcia_collections)} of ${fmt(stats.tcia_datasets)} published datasets ` +
-    `<span style="color:#9ca3af">· non-TCIA also indexed: ${fmt(stats.non_tcia_patients)} · IDC ${fmt(stats.in_idc)} · CDA ${fmt(stats.in_cda)}</span>`;
-  const nonTciaEl = document.getElementById("non-tcia-count");
-  if (nonTciaEl) nonTciaEl.textContent = `(${fmt(stats.non_tcia_patients)})`;
+  const ageSourcesRes = await fetch("/api/age_sources").then(r => r.json());
+  ageSourceOrder = ageSourcesRes.sources.map(s => ({ key: s.key, label: s.label, included: true }));
+  renderAgeSources();
 
   document.getElementById("clear-all").onclick = () => {
     rootGroup = { op: "and", rules: [] };
@@ -68,6 +69,88 @@ async function init() {
 
   render();
   runSearch();
+
+  // Stats aggregate over the whole bundle and can be slow; fetch them
+  // independently so a slow or failing /api/stats never blocks the builder
+  // or the first search from rendering.
+  fetch("/api/stats").then(r => r.json()).then(stats => {
+    const fmt = n => (n ?? "?").toLocaleString?.() ?? "?";
+    document.getElementById("stats").innerHTML =
+      `<strong>TCIA:</strong> ${fmt(stats.tcia_patients)} patients across ${fmt(stats.tcia_collections)} of ${fmt(stats.tcia_datasets)} published datasets ` +
+      `<span style="color:#9ca3af">· clinical-only also indexed: ${fmt(stats.clinical_only_patients)} · public DICOM ${fmt(stats.has_public_dicom)} · clinical ${fmt(stats.has_clinical)}</span>`;
+    const nonTciaEl = document.getElementById("non-tcia-count");
+    if (nonTciaEl) nonTciaEl.textContent = `(${fmt(stats.clinical_only_patients)})`;
+  }).catch(() => {
+    document.getElementById("stats").textContent = "stats unavailable";
+  });
+}
+
+// ---------- advanced options: age source priority ----------
+
+function ageSourcesPayload() {
+  return ageSourceOrder.map(({ key, included }) => ({ key, included }));
+}
+
+function renderAgeSources() {
+  const list = document.getElementById("age-source-list");
+  if (!list) return;
+  list.innerHTML = "";
+
+  const move = (i, delta) => {
+    const j = i + delta;
+    if (j < 0 || j >= ageSourceOrder.length) return;
+    [ageSourceOrder[i], ageSourceOrder[j]] = [ageSourceOrder[j], ageSourceOrder[i]];
+    renderAgeSources();
+    currentPage = 0;
+    runSearch();
+  };
+
+  ageSourceOrder.forEach((item, i) => {
+    const li = document.createElement("li");
+    li.className = "age-source-row" + (item.included ? "" : " excluded");
+
+    const rank = document.createElement("span");
+    rank.className = "age-source-rank";
+    rank.textContent = `${i + 1}.`;
+    li.appendChild(rank);
+
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.checked = item.included;
+    cb.title = "Include this source when computing age";
+    cb.onchange = () => {
+      item.included = cb.checked;
+      renderAgeSources();
+      currentPage = 0;
+      runSearch();
+    };
+    li.appendChild(cb);
+
+    const label = document.createElement("span");
+    label.className = "age-source-label";
+    label.textContent = item.label;
+    li.appendChild(label);
+
+    const up = document.createElement("button");
+    up.type = "button";
+    up.className = "btn ghost small";
+    up.textContent = "▲";
+    up.title = "Raise priority";
+    up.disabled = i === 0;
+    up.onclick = () => move(i, -1);
+    li.appendChild(up);
+
+    const down = document.createElement("button");
+    down.type = "button";
+    down.className = "btn ghost small";
+    down.textContent = "▼";
+    down.title = "Lower priority";
+    down.disabled = i === ageSourceOrder.length - 1;
+    down.onclick = () => move(i, 1);
+    li.appendChild(down);
+
+    list.appendChild(li);
+  });
 }
 
 // ---------- natural language search ----------
@@ -419,12 +502,16 @@ async function runSearch() {
   status.textContent = "searching…";
   const cleaned = cleanQuery(rootGroup) || { op: "and", rules: [] };
   const includeNonTcia = document.getElementById("include-non-tcia").checked;
-  const body = { query: cleaned, limit: pageSize, offset: currentPage * pageSize, include_non_tcia: includeNonTcia };
+  const body = {
+    query: cleaned, limit: pageSize, offset: currentPage * pageSize,
+    include_non_tcia: includeNonTcia, age_sources: ageSourcesPayload(),
+  };
 
   // Remember what produced these results; match status is query-dependent, so
   // drop the per-patient dataset cache (selections themselves persist).
   lastQuery = cleaned;
   lastIncludeNonTcia = includeNonTcia;
+  lastAgeSources = body.age_sources;
   lastActiveQuery = Array.isArray(cleaned.rules) && cleaned.rules.length > 0;
   patientDatasetsCache = {};
   try {
@@ -436,7 +523,7 @@ async function runSearch() {
     if (res.error) { status.textContent = `error: ${res.error}`; return; }
     lastTotal = res.total;
     renderResults(res);
-    status.textContent = `${res.total.toLocaleString()} matches`;
+    status.textContent = `${res.total.toLocaleString()} matches (${res.distinct_patients.toLocaleString()} distinct patients)`;
   } catch (e) {
     status.textContent = `error: ${e.message}`;
   }
@@ -444,6 +531,15 @@ async function runSearch() {
 
 function renderResults(res) {
   document.getElementById("total").textContent = res.total.toLocaleString();
+  // `total` counts (patient, collection) membership rows, which over-counts
+  // anyone matched in multiple collections — show the deduplicated figure
+  // alongside it rather than implying they're the same number.
+  const distinctEl = document.getElementById("distinct-total");
+  if (distinctEl) {
+    distinctEl.textContent = res.total === res.distinct_patients
+      ? ""
+      : ` (${res.distinct_patients.toLocaleString()} distinct patients)`;
+  }
   const thead = document.querySelector("#results thead");
   const tbody = document.querySelector("#results tbody");
   thead.innerHTML = "";
@@ -472,10 +568,9 @@ function renderResults(res) {
     const pcb = document.createElement("input");
     pcb.type = "checkbox";
     pcb.className = "patient-check";
-    pcb.dataset.pid = row.patient_id ?? "";
-    pcb.dataset.collection = row.collection ?? "";
+    pcb.dataset.key = rowKey(row);
     pcb.title = "Select this patient (and all its collections)";
-    pcb.onchange = () => onPatientToggle(row.patient_id, row.collection, pcb);
+    pcb.onchange = () => onPatientToggle(row, pcb);
     tdSel.appendChild(pcb);
     r.appendChild(tdSel);
 
@@ -492,7 +587,7 @@ function renderResults(res) {
     for (const c of res.columns) {
       const td = document.createElement("td");
       const v = row[c];
-      if (c === "in_idc" || c === "in_cda") {
+      if (c === "has_public_dicom" || c === "has_clinical" || c === "has_controlled_data" || c === "has_public_non_dicom" || c === "has_imaging") {
         td.className = "checkmark " + (v ? "yes" : "no");
         td.textContent = v ? "✓" : "—";
       } else if (v === null || v === undefined || v === "") {
@@ -518,52 +613,65 @@ function renderResults(res) {
 }
 
 // ---------- selection state ----------
-// A selection is a set of (patient, collection) pairs. The patient checkbox is
-// the parent: checking it selects every collection under that patient (fetched
+// A selection is a set of (person, collection) pairs. The patient checkbox is
+// the parent: checking it selects every collection for that person (fetched
 // lazily); the collection checkboxes in the expand panel are the children.
+//
+// Rows are keyed by `participant_key` — the bundle's curated, evidence-backed
+// person identity — not by the raw displayed patient_id, since the same-looking
+// bare ID in two different collections is not assumed to be the same person
+// (see /api/patient_datasets). Clinical-only rows (no participant_key) fall
+// back to a (collection, patient_id) composite key.
 
-let patientDatasetsCache = {};     // pid -> datasets[] (from the endpoint)
-const selected = new Map();        // pid -> Set(collection)
+function rowKey(row) {
+  return row.participant_key || `clinical:${row.collection ?? ""}|${row.patient_id ?? ""}`;
+}
 
-async function loadPatientDatasets(pid, collection) {
-  if (patientDatasetsCache[pid]) return patientDatasetsCache[pid];
+let patientDatasetsCache = {};     // row key -> datasets[] (from the endpoint)
+const selected = new Map();        // row key -> Set(collection)
+
+async function loadPatientDatasets(row) {
+  const key = rowKey(row);
+  if (patientDatasetsCache[key]) return patientDatasetsCache[key];
   const res = await fetch("/api/patient_datasets", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
-      patient_id: pid ?? "", collection: collection ?? "",
-      query: lastQuery, include_non_tcia: lastIncludeNonTcia,
+      participant_key: row.participant_key ?? "",
+      patient_id: row.patient_id ?? "", collection: row.collection ?? "",
+      query: lastQuery, include_non_tcia: lastIncludeNonTcia, age_sources: lastAgeSources,
     }),
   }).then(r => r.json());
-  patientDatasetsCache[pid] = res.datasets || [];
-  return patientDatasetsCache[pid];
+  patientDatasetsCache[key] = res.datasets || [];
+  return patientDatasetsCache[key];
 }
 
-async function onPatientToggle(pid, collection, checkbox) {
+async function onPatientToggle(row, checkbox) {
+  const key = rowKey(row);
   if (checkbox.checked) {
-    const ds = await loadPatientDatasets(pid, collection);
+    const ds = await loadPatientDatasets(row);
     // Only the collections that match the active search (all, if no filter).
     const chosen = ds.filter(d => d.matches_search).map(d => d.collection);
-    if (chosen.length) selected.set(pid, new Set(chosen));
-    else selected.delete(pid);
+    if (chosen.length) selected.set(key, new Set(chosen));
+    else selected.delete(key);
   } else {
-    selected.delete(pid);
+    selected.delete(key);
   }
   refreshSelection();
 }
 
-function onCollectionToggle(pid, coll, checkbox) {
-  let set = selected.get(pid);
-  if (!set) { set = new Set(); selected.set(pid, set); }
+function onCollectionToggle(key, coll, checkbox) {
+  let set = selected.get(key);
+  if (!set) { set = new Set(); selected.set(key, set); }
   if (checkbox.checked) set.add(coll); else set.delete(coll);
-  if (set.size === 0) selected.delete(pid);
+  if (set.size === 0) selected.delete(key);
   refreshSelection();
 }
 
 function refreshSelection() {
   document.querySelectorAll(".patient-check").forEach(cb => {
-    const set = selected.get(cb.dataset.pid);
-    const total = patientDatasetsCache[cb.dataset.pid]?.length;
+    const set = selected.get(cb.dataset.key);
+    const total = patientDatasetsCache[cb.dataset.key]?.length;
     if (!set || set.size === 0) {
       cb.checked = false; cb.indeterminate = false;
     } else if (total != null && set.size >= total) {
@@ -573,7 +681,7 @@ function refreshSelection() {
     }
   });
   document.querySelectorAll(".collection-check").forEach(cb => {
-    cb.checked = !!selected.get(cb.dataset.pid)?.has(cb.dataset.coll);
+    cb.checked = !!selected.get(cb.dataset.key)?.has(cb.dataset.coll);
   });
   let patients = 0, colls = 0;
   selected.forEach(set => { if (set.size) { patients++; colls += set.size; } });
@@ -605,7 +713,7 @@ async function toggleDetail(rowEl, btn, row, colspan) {
   rowEl.after(detail);
 
   try {
-    const datasets = await loadPatientDatasets(row.patient_id, row.collection);
+    const datasets = await loadPatientDatasets(row);
     td.innerHTML = "";
     td.appendChild(renderPatientDatasets(row, datasets));
     refreshSelection();
@@ -615,8 +723,8 @@ async function toggleDetail(rowEl, btn, row, colspan) {
 }
 
 const SOURCE_LABELS = [
-  ["in_idc", "IDC"], ["in_pathdb", "PathDB"], ["in_nifti", "NIfTI"],
-  ["in_controlled", "Controlled"], ["in_manifest", "Manifest"], ["in_cda", "CDA"],
+  ["has_public_dicom", "Public DICOM (IDC)"], ["has_public_non_dicom", "Public non-DICOM"],
+  ["has_controlled_data", "Controlled"], ["has_clinical", "Clinical"],
 ];
 
 function renderPatientDatasets(row, datasets) {
@@ -646,13 +754,13 @@ function renderPatientDatasets(row, datasets) {
     const sources = SOURCE_LABELS.filter(([k]) => d[k]).map(([, l]) => l).join(", ");
     const fields = [
       ["Title", d.title],
-      ["Access", d.access_level],
       ["Sources", sources],
       ["Diagnosis", d.diagnosis],
       ["Cancer type", d.cancer_types],
-      ["Anatomy / body part", d.body_parts],
       ["Modalities", d.modalities],
       ["Stage", d.stage],
+      ["Grade", d.grade],
+      ["Vital status", d.vital_status],
       ["Dataset subjects", d.subjects],
       ["Program", d.program],
     ].filter(([, v]) => v !== null && v !== undefined && v !== "");
@@ -665,10 +773,10 @@ function renderPatientDatasets(row, datasets) {
     const ccb = document.createElement("input");
     ccb.type = "checkbox";
     ccb.className = "collection-check";
-    ccb.dataset.pid = row.patient_id ?? "";
+    ccb.dataset.key = rowKey(row);
     ccb.dataset.coll = d.collection;
     ccb.title = "Select this collection for this patient";
-    ccb.onchange = () => onCollectionToggle(row.patient_id, d.collection, ccb);
+    ccb.onchange = () => onCollectionToggle(rowKey(row), d.collection, ccb);
     name.appendChild(ccb);
     name.appendChild(document.createTextNode(" " + d.collection));
     if (d.is_current) {

@@ -1,5 +1,1 @@
 flask>=3.0
-pandas<=2.2.4
-idc-index
-cdapython
-xlrd>=2.0.1
