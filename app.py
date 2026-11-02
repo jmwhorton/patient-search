@@ -228,6 +228,26 @@ def _rule_to_sql(rule: dict, params: list, column_overrides: dict[str, str] | No
     raise QueryError(f"unhandled type: {ftype}")
 
 
+def _where_clause(
+    query: dict,
+    include_clinical_only: bool,
+    age_source_order: list[str] | None = None,
+) -> tuple[str, list, dict[str, str]]:
+    """Build the WHERE clause (plus its params and age-column overrides) shared
+    by /api/search, /api/count, and the bulk-selection path for /api/manifest —
+    every "find the matching patient_search rows" entry point funnels through
+    this so they can't drift out of sync with each other."""
+    age_years_expr, age_source_expr = _age_sql_exprs(
+        age_source_order if age_source_order is not None else DEFAULT_AGE_SOURCE_ORDER
+    )
+    column_overrides = {"age_years": age_years_expr, "age_source": age_source_expr}
+    params: list = []
+    where = _rule_to_sql(query, params, column_overrides) if query and query.get("rules") else "1=1"
+    if not include_clinical_only:
+        where = f"(has_imaging = 1) AND ({where})"
+    return where, params, column_overrides
+
+
 def build_sql(
     query: dict,
     limit: int,
@@ -235,15 +255,9 @@ def build_sql(
     include_clinical_only: bool,
     age_source_order: list[str] | None = None,
 ) -> tuple[str, str, str, list]:
-    age_years_expr, age_source_expr = _age_sql_exprs(
-        age_source_order if age_source_order is not None else DEFAULT_AGE_SOURCE_ORDER
-    )
-    column_overrides = {"age_years": age_years_expr, "age_source": age_source_expr}
-
-    params: list = []
-    where = _rule_to_sql(query, params, column_overrides) if query and query.get("rules") else "1=1"
-    if not include_clinical_only:
-        where = f"(has_imaging = 1) AND ({where})"
+    where, params, column_overrides = _where_clause(query, include_clinical_only, age_source_order)
+    age_years_expr = column_overrides["age_years"]
+    age_source_expr = column_overrides["age_source"]
     # participant_key rides along for the frontend's selection/grouping key but is
     # not one of the rendered table columns (see DEFAULT_COLUMNS / res.columns).
     # age_years/age_source are computed per request from the user's advanced-options
@@ -318,6 +332,37 @@ def api_values():
         return jsonify({"values": [{"value": v, "count": n} for v, n in values]})
 
     return jsonify({"values": [{"value": r["v"], "count": r["n"]} for r in rows][:500]})
+
+
+@app.post("/api/count")
+def api_count():
+    """Cheap match count for the live preview in the query builder — same WHERE
+    clause as /api/search but no row fetch, so it's fast enough to call on
+    every rule edit."""
+    payload = request.get_json(silent=True) or {}
+    query = payload.get("query", {"op": "and", "rules": []})
+    include_clinical_only = bool(payload.get("include_non_tcia", False))
+    raw_age_sources = payload.get("age_sources")
+    age_source_order = (
+        None
+        if raw_age_sources is None
+        else [
+            item.get("key") for item in raw_age_sources
+            if item.get("included") and item.get("key") in AGE_SOURCE_KEYS
+        ]
+    )
+    try:
+        where, params, _ = _where_clause(query, include_clinical_only, age_source_order)
+    except QueryError as e:
+        return jsonify({"error": str(e)}), 400
+    # Same total/distinct_patients split as /api/search: total counts
+    # (patient, collection) membership rows, distinct_patients the people.
+    db = get_db()
+    total = db.execute(f"SELECT COUNT(*) AS n FROM patient_search WHERE {where}", params).fetchone()["n"]
+    distinct_patients = db.execute(
+        f"SELECT COUNT(DISTINCT patient_id) AS n FROM patient_search WHERE {where}", params
+    ).fetchone()["n"]
+    return jsonify({"total": total, "distinct_patients": distinct_patients})
 
 
 @app.post("/api/search")
@@ -556,18 +601,10 @@ def _bulk_selection_pairs(db: sqlite3.Connection, payload: dict) -> tuple[list[t
             if item.get("included") and item.get("key") in AGE_SOURCE_KEYS
         ]
     )
-    age_years_expr, age_source_expr = _age_sql_exprs(
-        age_source_order if age_source_order is not None else DEFAULT_AGE_SOURCE_ORDER
-    )
-    column_overrides = {"age_years": age_years_expr, "age_source": age_source_expr}
-
-    params: list = []
     try:
-        where = _rule_to_sql(query, params, column_overrides) if query and query.get("rules") else "1=1"
+        where, params, _ = _where_clause(query, include_clinical_only, age_source_order)
     except QueryError:
         return None, 0
-    if not include_clinical_only:
-        where = f"(has_imaging = 1) AND ({where})"
 
     matched = db.execute(
         f"SELECT DISTINCT patient_id, collection, participant_group_id FROM patient_search WHERE {where}",

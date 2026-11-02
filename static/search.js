@@ -66,7 +66,9 @@ async function init() {
   });
 
   document.getElementById("run").onclick = () => { resetBulkSelection(); currentPage = 0; runSearch(); };
-  document.getElementById("include-non-tcia").onchange = () => { resetBulkSelection(); currentPage = 0; runSearch(); };
+  document.getElementById("include-non-tcia").onchange = () => {
+    resetBulkSelection(); currentPage = 0; scheduleLiveCount(); runSearch();
+  };
   document.getElementById("page-size").onchange = (e) => { pageSize = +e.target.value; currentPage = 0; runSearch(); };
   document.getElementById("prev").onclick = () => { if (currentPage > 0) { currentPage--; runSearch(); } };
   document.getElementById("next").onclick = () => {
@@ -268,6 +270,7 @@ function render() {
   root.innerHTML = "";
   root.appendChild(renderGroup(rootGroup, null));
   document.getElementById("rule-count").textContent = `(${countRules(rootGroup)})`;
+  scheduleLiveCount();
 }
 
 function countRules(node) {
@@ -403,7 +406,7 @@ function makeValueInput(rule, spec) {
       if (Boolean(rule.value) === v.v) o.selected = true;
       sel.appendChild(o);
     }
-    sel.onchange = (e) => { rule.value = e.target.value === "true"; };
+    sel.onchange = (e) => { rule.value = e.target.value === "true"; scheduleLiveCount(); };
     if (rule.value === "" || rule.value === undefined) rule.value = true;
     return sel;
   }
@@ -424,7 +427,7 @@ function makeValueInput(rule, spec) {
         sel.appendChild(o);
       }
     });
-    sel.onchange = (e) => { rule.value = e.target.value; };
+    sel.onchange = (e) => { rule.value = e.target.value; scheduleLiveCount(); };
     return sel;
   }
 
@@ -437,10 +440,10 @@ function makeValueInput(rule, spec) {
     rule.value = v;
     const a = document.createElement("input");
     a.type = "number"; a.placeholder = "min"; a.value = v[0]; a.className = "value"; a.style.flex = "1";
-    a.oninput = (e) => { rule.value[0] = e.target.value === "" ? "" : +e.target.value; };
+    a.oninput = (e) => { rule.value[0] = e.target.value === "" ? "" : +e.target.value; scheduleLiveCount(); };
     const b = document.createElement("input");
     b.type = "number"; b.placeholder = "max"; b.value = v[1]; b.className = "value"; b.style.flex = "1";
-    b.oninput = (e) => { rule.value[1] = e.target.value === "" ? "" : +e.target.value; };
+    b.oninput = (e) => { rule.value[1] = e.target.value === "" ? "" : +e.target.value; scheduleLiveCount(); };
     wrap.appendChild(a); wrap.appendChild(b);
     return wrap;
   }
@@ -452,6 +455,7 @@ function makeValueInput(rule, spec) {
   inp.placeholder = spec.type === "number" ? "value" : "search…";
   inp.oninput = (e) => {
     rule.value = spec.type === "number" ? (e.target.value === "" ? "" : +e.target.value) : e.target.value;
+    scheduleLiveCount();
   };
 
   if (spec.type === "text") {
@@ -482,6 +486,46 @@ async function loadValues(field) {
   const res = await fetch(`/api/values?field=${encodeURIComponent(field)}`).then(r => r.json());
   valueCache[field] = res.values || [];
   return valueCache[field];
+}
+
+// ---------- live match-count preview ----------
+// As the builder tree changes, debounce a cheap count-only request so the user
+// sees roughly how many patients the query-in-progress matches before
+// clicking Search.
+
+let liveCountTimer = null;
+let liveCountSeq = 0;
+
+function scheduleLiveCount() {
+  clearTimeout(liveCountTimer);
+  liveCountTimer = setTimeout(fetchLiveCount, 300);
+}
+
+async function fetchLiveCount() {
+  const el = document.getElementById("live-count");
+  if (!el) return;
+  const cleaned = cleanQuery(rootGroup) || { op: "and", rules: [] };
+  const includeNonTcia = document.getElementById("include-non-tcia").checked;
+
+  const seq = ++liveCountSeq;
+  el.textContent = "…";
+  el.classList.add("loading");
+  try {
+    const res = await fetch("/api/count", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ query: cleaned, include_non_tcia: includeNonTcia, age_sources: ageSourcesPayload() }),
+    }).then(r => r.json());
+    if (seq !== liveCountSeq) return; // superseded by a later edit
+    el.classList.remove("loading");
+    if (res.error) { el.textContent = ""; return; }
+    const suffix = res.total === res.distinct_patients ? "" : ` (${res.distinct_patients.toLocaleString()} distinct patients)`;
+    el.textContent = `${res.total.toLocaleString()} matches${suffix}`;
+  } catch (e) {
+    if (seq !== liveCountSeq) return;
+    el.classList.remove("loading");
+    el.textContent = "";
+  }
 }
 
 // ---------- search ----------
@@ -530,7 +574,11 @@ async function runSearch() {
     if (res.error) { status.textContent = `error: ${res.error}`; return; }
     lastTotal = res.total;
     renderResults(res);
-    status.textContent = `${res.total.toLocaleString()} matches (${res.distinct_patients.toLocaleString()} distinct patients)`;
+    renderQuerySummary(lastQuery, lastIncludeNonTcia);
+    // Match counts live in the live-count preview (updates as you type) and the
+    // results header above the table — repeating them here, only updated on
+    // search, was redundant and could go stale relative to the live one.
+    status.textContent = "";
   } catch (e) {
     status.textContent = `error: ${e.message}`;
   }
@@ -631,6 +679,98 @@ function renderResults(res) {
   document.getElementById("next").disabled = end >= res.total;
 
   refreshSelection();
+}
+
+// ---------- query summary (human-readable recap above the results) ----------
+// Renders the query that produced the *current* results (lastQuery/
+// lastIncludeNonTcia, set by runSearch) as chips joined by AND/OR connectors,
+// with nested groups shown as a bracketed cluster — a readable counterpart to
+// the raw rule tree in the builder above.
+
+const NUM_SYMBOLS = { "=": "=", "!=": "≠", "<": "<", "<=": "≤", ">": ">", ">=": "≥" };
+const TEXT_VERBS = { contains: "contains", starts_with: "starts with", equals: "is", not_equals: "is not" };
+
+function describeRule(rule) {
+  const spec = FIELD_MAP[rule.field];
+  const label = spec ? spec.label : rule.field;
+  const op = rule.op;
+
+  if (op === "is_null") return `${label} is empty`;
+  if (op === "is_not_null") return `${label} is set`;
+
+  if (spec && spec.type === "bool") {
+    const truthy = rule.value === true || rule.value === "true" || rule.value === 1;
+    return truthy ? label : `Not ${label.charAt(0).toLowerCase()}${label.slice(1)}`;
+  }
+
+  if (spec && spec.type === "number" && op === "between") {
+    const v = Array.isArray(rule.value) ? rule.value : ["", ""];
+    return `${label} between ${v[0]} and ${v[1]}`;
+  }
+
+  if (Array.isArray(rule.value)) {
+    const joined = rule.value.map(v => `"${v}"`).join(", ");
+    if (op === "contains") return `${label} contains any of ${joined}`;
+    return `${label} is ${op === "not_in" ? "not " : ""}one of ${joined}`;
+  }
+
+  if (spec && spec.type === "number" && NUM_SYMBOLS[op]) {
+    return `${label} ${NUM_SYMBOLS[op]} ${rule.value}`;
+  }
+
+  const verb = TEXT_VERBS[op] || op;
+  const val = spec && spec.type === "text" ? `"${rule.value}"` : rule.value;
+  return `${label} ${verb} ${val}`;
+}
+
+function renderSummaryGroup(group, nested) {
+  const wrap = document.createElement("span");
+  wrap.className = nested ? "qs-group qs-group-nested" : "qs-group";
+  group.rules.forEach((node, i) => {
+    if (i > 0) {
+      const conn = document.createElement("span");
+      conn.className = "qs-connector";
+      conn.textContent = group.op === "or" ? "or" : "and";
+      wrap.appendChild(conn);
+    }
+    if (node.rules) {
+      wrap.appendChild(renderSummaryGroup(node, true));
+    } else {
+      const chip = document.createElement("span");
+      chip.className = "qs-chip";
+      chip.textContent = describeRule(node);
+      wrap.appendChild(chip);
+    }
+  });
+  return wrap;
+}
+
+function renderQuerySummary(query, includeNonTcia) {
+  const el = document.getElementById("query-summary");
+  if (!el) return;
+  el.innerHTML = "";
+  el.classList.remove("empty");
+
+  const hasRules = query && Array.isArray(query.rules) && query.rules.length > 0;
+  if (!hasRules && !includeNonTcia) {
+    el.classList.add("empty");
+    el.textContent = "Showing all patients — no filters applied.";
+    return;
+  }
+
+  const label = document.createElement("span");
+  label.className = "qs-label";
+  label.textContent = "Showing:";
+  el.appendChild(label);
+
+  if (hasRules) el.appendChild(renderSummaryGroup(query, false));
+
+  if (includeNonTcia) {
+    const chip = document.createElement("span");
+    chip.className = "qs-chip qs-chip-muted";
+    chip.textContent = "including clinical-only patients";
+    el.appendChild(chip);
+  }
 }
 
 // ---------- selection state ----------
