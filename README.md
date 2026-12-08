@@ -64,9 +64,8 @@ docker compose up --build
 ```
 
 The image is self-contained at build time; `docker-compose.yml` bind-mounts
-`scripts/tcia_v2_bundle.py` in from the sibling `tcia-query-skill` checkout
-at runtime instead (set `TCIA_QUERY_SKILL_DIR` first if yours isn't a plain
-sibling). The web app starts serving immediately; on first start (no
+the sibling `tcia-query-skill` checkout (read-only) at runtime instead (set
+`TCIA_QUERY_SKILL_DIR` first if yours isn't a plain sibling). The web app starts serving immediately; on first start (no
 harvested DB in `./data` yet) the bundle is installed and harvested in the
 background, and after that it refreshes daily — see "Automatic daily
 refresh" below. `./data` is a volume, so restarts serve the last good data

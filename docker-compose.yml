@@ -5,17 +5,18 @@ services:
     ports:
       - "5050:5050"
     volumes:
-      # The tcia-query-skill installer this image runs at startup — read
-      # from a sibling checkout rather than baked into the image, so the
-      # build doesn't need that checkout at all. Set TCIA_QUERY_SKILL_DIR if
-      # yours isn't a plain sibling of this directory.
-      - ${TCIA_QUERY_SKILL_DIR:-../tcia-query-skill}/scripts/tcia_v2_bundle.py:/app/tcia_v2_bundle.py:ro
+      # The whole tcia-query-skill checkout, read-only. Its installer
+      # (scripts/tcia_v2_bundle.py) imports sibling modules from scripts/, so
+      # mounting just that one file isn't enough. Set TCIA_QUERY_SKILL_DIR
+      # if yours isn't a plain sibling of this directory.
+      - ${TCIA_QUERY_SKILL_DIR:-../tcia-query-skill}:/opt/tcia-query-skill:ro
       - ./cache:/app/cache
       # Harvested DB + refresh status/lock. Persisted so a restart serves the
       # last good data immediately instead of re-harvesting before it's usable.
       - ./data:/app/data
     environment:
       - TCIA_V2_INSTALL_DIR=/app/cache/tcia-metadata-v2-latest
+      - TCIA_QUERY_SKILL_DIR=/opt/tcia-query-skill
       # Daily refresh (bundle re-install + harvest). The live DB is swapped
       # only after both finish and the new harvest validates.
       - REFRESH_ENABLED=${REFRESH_ENABLED:-true}
