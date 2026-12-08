@@ -1,4 +1,4 @@
-# TCIA Patient Search (prototype)
+# TCIA Participant Explorer (prototype)
 
 A patient-centric search UI over TCIA metadata: filter by diagnosis, stage,
 sex, age, species, modality, and more, across both imaged and clinical-only
