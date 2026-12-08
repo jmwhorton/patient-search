@@ -21,9 +21,18 @@ checkout — see config.py's TCIA_QUERY_SKILL_DIR):
 
 Then, from inside the patient-search directory:
     python3 harvest.py
+
+The new database is built in a temp file, validated (integrity check, non-empty
+core tables, and no drastic row-count drop vs. the live copy — see
+HARVEST_MIN_ROW_RATIO), and only then atomically renamed over the live file.
+If any step fails the live database is left exactly as it was.
+
+refresh.py / scheduler.py run this automatically each day after re-installing
+the bundle; see config.py's "scheduled refresh" section.
 """
 from __future__ import annotations
 
+import argparse
 import sqlite3
 import sys
 import time
@@ -37,6 +46,7 @@ if str(APP_DIR) not in sys.path:
 from config import (
     CLINICAL_DB,
     CONTROLLED_DB,
+    HARVEST_MIN_ROW_RATIO,
     PARTICIPANT_INVENTORY_DB,
     PATIENT_SEARCH_DB,
     PUBLIC_NON_DICOM_DB,
@@ -250,6 +260,58 @@ def build(output_path: Path) -> None:
     tmp_path.unlink(missing_ok=True)
 
     t0 = time.monotonic()
+    try:
+        _build_into(tmp_path)
+        _validate(tmp_path, output_path)
+    except BaseException:
+        # Never leave a half-built file around; the live DB is untouched.
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+    tmp_path.replace(output_path)
+    print(f"[harvest] wrote {output_path} in {time.monotonic() - t0:.1f}s", flush=True)
+
+
+class HarvestValidationError(RuntimeError):
+    pass
+
+
+def _validate(new_path: Path, live_path: Path) -> None:
+    """Refuse to swap in a harvest that looks broken."""
+    print("[harvest] validating", flush=True)
+    db = sqlite3.connect(f"file:{new_path}?mode=ro", uri=True)
+    try:
+        (check,) = db.execute("PRAGMA quick_check").fetchone()
+        if check != "ok":
+            raise HarvestValidationError(f"integrity check failed: {check}")
+        (new_rows,) = db.execute("SELECT COUNT(*) FROM patient_search").fetchone()
+        (new_datasets,) = db.execute("SELECT COUNT(*) FROM datasets").fetchone()
+    finally:
+        db.close()
+    if new_rows == 0 or new_datasets == 0:
+        raise HarvestValidationError(
+            f"new harvest is empty (patient_search={new_rows}, datasets={new_datasets})"
+        )
+
+    if HARVEST_MIN_ROW_RATIO > 0 and live_path.exists():
+        try:
+            live = sqlite3.connect(f"file:{live_path}?mode=ro", uri=True)
+            try:
+                (old_rows,) = live.execute("SELECT COUNT(*) FROM patient_search").fetchone()
+            finally:
+                live.close()
+        except sqlite3.Error:
+            old_rows = 0  # live copy unreadable — nothing sensible to compare to
+        if old_rows and new_rows < old_rows * HARVEST_MIN_ROW_RATIO:
+            raise HarvestValidationError(
+                f"patient_search shrank from {old_rows:,} to {new_rows:,} rows "
+                f"(below HARVEST_MIN_ROW_RATIO={HARVEST_MIN_ROW_RATIO:g}); keeping the "
+                "live database. Set HARVEST_MIN_ROW_RATIO=0 to accept it anyway."
+            )
+    print(f"[harvest]   ok ({new_rows:,} patient_search rows)", flush=True)
+
+
+def _build_into(tmp_path: Path) -> None:
     db = sqlite3.connect(tmp_path)
     try:
         db.execute("ATTACH DATABASE ? AS inventory", (f"file:{PARTICIPANT_INVENTORY_DB}?mode=ro",))
@@ -325,9 +387,30 @@ def build(output_path: Path) -> None:
     finally:
         db.close()
 
-    tmp_path.replace(output_path)
-    print(f"[harvest] wrote {output_path} in {time.monotonic() - t0:.1f}s", flush=True)
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Build the patient_search database.")
+    parser.add_argument(
+        "--no-lock", action="store_true",
+        help="skip the refresh lock (used by refresh.py, which already holds it)",
+    )
+    args = parser.parse_args()
+    try:
+        if args.no_lock:
+            build(PATIENT_SEARCH_DB)
+        else:
+            from refresh import RefreshAlreadyRunning, refresh_lock
+            try:
+                with refresh_lock():
+                    build(PATIENT_SEARCH_DB)
+            except RefreshAlreadyRunning as exc:
+                print(f"[harvest] {exc}; not starting a second harvest", file=sys.stderr)
+                return 2
+    except HarvestValidationError as exc:
+        print(f"[harvest] validation failed: {exc}", file=sys.stderr)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    build(PATIENT_SEARCH_DB)
+    sys.exit(main())

@@ -58,3 +58,65 @@ def clean_program_name(raw: str | None) -> str | None:
         return raw
     match = _PROGRAM_NAME_RE.search(raw)
     return match.group(1).strip() if match else raw
+
+
+# ---------- scheduled refresh (see refresh.py / scheduler.py) ----------
+#
+# A daily job re-installs the TCIA metadata v2 bundle and re-runs harvest.py.
+# The app only ever reads PATIENT_SEARCH_DB, and that file is replaced in one
+# atomic rename *after* the install, the harvest, and a validation pass have
+# all succeeded — so a failed or half-finished refresh never reaches users.
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    return float(raw) if raw not in (None, "") else default
+
+
+# Master switch for the in-container daily scheduler.
+REFRESH_ENABLED = _env_bool("REFRESH_ENABLED", True)
+
+# Local wall-clock time of the daily refresh, 24h "HH:MM".
+REFRESH_TIME = os.environ.get("REFRESH_TIME", "03:00")
+
+# IANA time zone for REFRESH_TIME (e.g. "America/Chicago"). Empty = the
+# machine's local time (which is UTC inside a container unless TZ is set).
+REFRESH_TZ = os.environ.get("REFRESH_TZ", "")
+
+# What to do when the scheduler starts:
+#   if_missing — refresh immediately only if there's no harvested DB yet (default)
+#   always     — refresh immediately on every start (the old entrypoint behaviour)
+#   never      — wait for the first scheduled time
+REFRESH_ON_START = os.environ.get("REFRESH_ON_START", "if_missing").strip().lower()
+
+# On a failed refresh, retry this many times, this many minutes apart. The
+# previously harvested data stays live throughout.
+REFRESH_RETRIES = int(_env_float("REFRESH_RETRIES", 2))
+REFRESH_RETRY_DELAY_MINUTES = _env_float("REFRESH_RETRY_DELAY_MINUTES", 30)
+
+# Hard time limits (minutes) for each step; 0 disables the limit.
+REFRESH_INSTALL_TIMEOUT_MINUTES = _env_float("REFRESH_INSTALL_TIMEOUT_MINUTES", 180)
+REFRESH_HARVEST_TIMEOUT_MINUTES = _env_float("REFRESH_HARVEST_TIMEOUT_MINUTES", 120)
+
+# The tcia-query-skill bundle installer, and the profile to install.
+BUNDLE_INSTALLER = Path(
+    os.environ.get("BUNDLE_INSTALLER")
+    or (TCIA_QUERY_SKILL_DIR / "scripts" / "tcia_v2_bundle.py")
+)
+BUNDLE_PROFILE = os.environ.get("BUNDLE_PROFILE", "research_detail")
+
+# Sanity guard before swapping in a new harvest: refuse it if its
+# patient_search row count is below this fraction of the live one (catches a
+# truncated or broken upstream release). 0 disables the comparison.
+HARVEST_MIN_ROW_RATIO = _env_float("HARVEST_MIN_ROW_RATIO", 0.5)
+
+# Lock + status files live next to the harvested DB.
+REFRESH_LOCK_PATH = PATIENT_SEARCH_DB.parent / ".refresh.lock"
+REFRESH_STATUS_PATH = PATIENT_SEARCH_DB.parent / "refresh_status.json"

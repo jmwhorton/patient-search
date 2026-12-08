@@ -33,6 +33,9 @@ htmlcov/
 # Harvested patient_search database (rebuild with harvest.py)
 data/patient_search.sqlite
 data/patient_search.sqlite.tmp
+data/.refresh.lock
+data/refresh_status.json
+data/refresh_status.json.tmp
 
 # Editors / OS
 .vscode/

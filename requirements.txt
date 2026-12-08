@@ -5,3 +5,6 @@ flask>=3.0
 # any installed tcia-query-skill bundle file.
 pandas<=2.2.4
 idc-index
+
+# IANA time-zone data for REFRESH_TZ (slim images / Windows lack a system copy).
+tzdata

@@ -11,6 +11,15 @@ services:
       # yours isn't a plain sibling of this directory.
       - ${TCIA_QUERY_SKILL_DIR:-../tcia-query-skill}/scripts/tcia_v2_bundle.py:/app/tcia_v2_bundle.py:ro
       - ./cache:/app/cache
+      # Harvested DB + refresh status/lock. Persisted so a restart serves the
+      # last good data immediately instead of re-harvesting before it's usable.
+      - ./data:/app/data
     environment:
       - TCIA_V2_INSTALL_DIR=/app/cache/tcia-metadata-v2-latest
+      # Daily refresh (bundle re-install + harvest). The live DB is swapped
+      # only after both finish and the new harvest validates.
+      - REFRESH_ENABLED=${REFRESH_ENABLED:-true}
+      - REFRESH_TIME=${REFRESH_TIME:-03:00}
+      - REFRESH_TZ=${REFRESH_TZ:-America/Chicago}
+      - REFRESH_ON_START=${REFRESH_ON_START:-if_missing}
     restart: unless-stopped

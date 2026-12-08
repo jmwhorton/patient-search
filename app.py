@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import sqlite3
 import sys
 from datetime import datetime, timezone
@@ -25,7 +26,7 @@ APP_DIR = Path(__file__).resolve().parent
 if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
-from config import PATIENT_SEARCH_DB, clean_program_name
+from config import PATIENT_SEARCH_DB, REFRESH_STATUS_PATH, clean_program_name
 
 app = Flask(__name__)
 
@@ -432,6 +433,25 @@ def api_stats():
         except sqlite3.OperationalError:
             out[q[0]] = None
     return jsonify(out)
+
+
+@app.get("/api/refresh_status")
+def api_refresh_status():
+    """When the live data was built, plus the scheduler's last/next run."""
+    try:
+        status = json.loads(REFRESH_STATUS_PATH.read_text())
+    except (FileNotFoundError, ValueError):
+        status = {}
+    data_built_at = None
+    if PATIENT_SEARCH_DB.exists():
+        try:
+            row = get_db().execute(
+                "SELECT value FROM harvest_meta WHERE key = 'built_at_utc'"
+            ).fetchone()
+            data_built_at = row["value"] if row else None
+        except sqlite3.OperationalError:
+            pass
+    return jsonify({"data_built_at_utc": data_built_at, **status})
 
 
 

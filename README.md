@@ -66,9 +66,11 @@ docker compose up --build
 The image is self-contained at build time; `docker-compose.yml` bind-mounts
 `scripts/tcia_v2_bundle.py` in from the sibling `tcia-query-skill` checkout
 at runtime instead (set `TCIA_QUERY_SKILL_DIR` first if yours isn't a plain
-sibling). On every container start, `docker-entrypoint.sh` re-installs the
-bundle and re-runs `harvest.py` automatically, so no manual setup is needed
-beyond `docker compose up`.
+sibling). The web app starts serving immediately; on first start (no
+harvested DB in `./data` yet) the bundle is installed and harvested in the
+background, and after that it refreshes daily — see "Automatic daily
+refresh" below. `./data` is a volume, so restarts serve the last good data
+straight away.
 
 ## Pointing at an existing bundle
 
@@ -82,11 +84,49 @@ export TCIA_V2_INSTALL_DIR=/path/to/tcia-metadata-v2-latest
 python3 harvest.py
 ```
 
-## Refreshing the data later
+## Automatic daily refresh
 
-The bundle and the harvested database are both point-in-time snapshots. To
-pick up new TCIA releases, rerun steps 2 and 3 above (re-install, then
-re-harvest). `harvest.py` writes to a temp file and atomically swaps it into
-place, so a running app picks up the new data on its next request without
-needing a restart.
+Once a day the app re-installs the bundle and re-runs `harvest.py`
+(`refresh.py`), driven by `scheduler.py`. Under gunicorn (including Docker)
+the scheduler starts automatically from `gunicorn.conf.py` — once, in its
+own process, not per worker. With `flask run`, start it yourself in another
+terminal: `python3 scheduler.py`.
 
+The app never sees a partial refresh. It only reads
+`data/patient_search.sqlite`, and that file is replaced in a single atomic
+rename only after **all** of these succeed:
+
+1. the bundle install exits cleanly (a failed install skips the harvest),
+2. the harvest builds a complete new database in a temp file,
+3. that database passes validation: SQLite integrity check, non-empty
+   `patient_search` / `datasets`, and a row count no lower than
+   `HARVEST_MIN_ROW_RATIO` (default 0.5) of the live one.
+
+If any step fails, the previous data stays live, the temp file is removed,
+and the run is retried. In-flight requests finish on the old file; the next
+request sees the new one, no restart needed. Only one refresh/harvest runs
+at a time (a lock in `data/.refresh.lock`).
+
+| Env var | Default | Meaning |
+|---|---|---|
+| `REFRESH_ENABLED` | `true` | Run the scheduler under gunicorn |
+| `REFRESH_TIME` | `03:00` | Daily run time, 24h `HH:MM` |
+| `REFRESH_TZ` | local time (`America/Chicago` in compose) | IANA zone for `REFRESH_TIME` |
+| `REFRESH_ON_START` | `if_missing` | Refresh at startup: `if_missing`, `always`, or `never` |
+| `REFRESH_RETRIES` / `REFRESH_RETRY_DELAY_MINUTES` | `2` / `30` | Retries after a failed run |
+| `REFRESH_INSTALL_TIMEOUT_MINUTES` / `REFRESH_HARVEST_TIMEOUT_MINUTES` | `180` / `120` | Per-step time limits (0 = none) |
+| `BUNDLE_INSTALLER` | `<tcia-query-skill>/scripts/tcia_v2_bundle.py` | Installer script |
+| `BUNDLE_PROFILE` | `research_detail` | Bundle profile to install |
+| `HARVEST_MIN_ROW_RATIO` | `0.5` | Shrink guard; `0` disables |
+
+Manual controls:
+
+```bash
+python3 refresh.py            # run a full refresh now (install + harvest)
+python3 refresh.py --status   # last run, last success/error, next scheduled run
+python3 harvest.py            # re-harvest only, from the installed bundle
+```
+
+`GET /api/refresh_status` returns the same status plus when the live data
+was built. To run refreshes from cron or a separate container instead, set
+`REFRESH_ENABLED=false` and call `python3 refresh.py` on your own schedule.
